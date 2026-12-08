@@ -18,11 +18,12 @@ use windows::Win32::System::Threading::{
     PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, ResumeThread, STARTUPINFOW,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR, Result as WindowsResult};
 
 use crate::env::{Environment, RegistryLocation};
 use crate::inventory::{
-    InstalledProgram, ProgramId, UninstallCommand, dedicated_install_folder, is_registered,
+    InstalledProgram, ProgramId, UninstallCommand, dedicated_install_folder, guid, is_registered,
+    is_shared_folder,
 };
 use crate::paths;
 
@@ -49,12 +50,19 @@ pub struct ProgramSnapshot {
 
 impl ProgramSnapshot {
     pub fn of(program: &InstalledProgram, env: &Environment) -> Self {
-        let install = program.install_location.as_deref().map(paths::normalize);
+        // A shared install location (Program Files itself, a drive root) says
+        // nothing about this program and would turn other programs' files into
+        // leftovers.
+        let install_location = program
+            .install_location
+            .clone()
+            .filter(|location| !is_shared_folder(location, env));
+        let install = install_location.as_deref().map(paths::normalize);
         let temp = paths::normalize(&env.folders.temp);
         let windows = paths::normalize(&env.folders.windows);
         let uninstaller_dir = match &program.uninstaller {
             UninstallCommand::Executable { program, .. } => program.parent(),
-            _ => None,
+            UninstallCommand::WindowsInstaller { .. } | UninstallCommand::Missing { .. } => None,
         };
         let icon_dir = program.icon.as_ref().and_then(|icon| icon.path.parent());
         let mut related_folders: Vec<PathBuf> = Vec::new();
@@ -63,11 +71,7 @@ impl ProgramSnapshot {
             let generic = paths::is_drive_root(&normalized)
                 || paths::is_within(&normalized, &windows)
                 || paths::is_within(&normalized, &temp)
-                || env
-                    .folders
-                    .all()
-                    .iter()
-                    .any(|known| paths::normalize(known) == normalized)
+                || is_shared_folder(folder, env)
                 || install
                     .as_deref()
                     .is_some_and(|install| paths::is_within(&normalized, install));
@@ -80,13 +84,15 @@ impl ProgramSnapshot {
         }
         let product_code = match &program.uninstaller {
             UninstallCommand::WindowsInstaller { product_code } => Some(product_code.clone()),
-            _ => crate::inventory::guid(program.registry_key.name()),
+            UninstallCommand::Executable { .. } | UninstallCommand::Missing { .. } => {
+                guid(program.registry_key.name())
+            }
         };
         Self {
             id: program.id.clone(),
             name: program.name.clone(),
             publisher: program.publisher.clone(),
-            install_location: program.install_location.clone(),
+            install_location,
             related_folders,
             registry_key: program.registry_key.clone(),
             product_code,
@@ -181,7 +187,7 @@ fn run_and_wait(
     arguments: &str,
     watched_folder: Option<&str>,
     finish: &FinishSignal,
-) -> windows::core::Result<Option<u32>> {
+) -> WindowsResult<Option<u32>> {
     let application = HSTRING::from(executable.as_os_str());
     let mut command_line: Vec<u16> = format!("\"{}\" {arguments}", executable.display())
         .encode_utf16()

@@ -1,5 +1,7 @@
 //! Path helpers: environment expansion and normalized comparison.
 
+use std::fs::Metadata;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -37,16 +39,34 @@ pub(crate) fn clean(value: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Lowercase, backslash-separated, without `\\?\` prefix or trailing separator.
+/// Lowercase, backslash-separated, with `.` and `..` resolved, without `\\?\` prefix or
+/// trailing separator.
 pub(crate) fn normalize(path: &Path) -> String {
     let mut text = path.to_string_lossy().replace('/', "\\").to_lowercase();
     if let Some(stripped) = text.strip_prefix(r"\\?\") {
         text = stripped.to_owned();
     }
-    while text.len() > 3 && text.ends_with('\\') {
-        text.pop();
+    let unc = text.starts_with(r"\\\\");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.split('\\') {
+        match part {
+            "." => {}
+            ".." if parts.len() > 1 => {
+                parts.pop();
+            }
+            ".." => {}
+            "" if !parts.is_empty() => {}
+            part => parts.push(part),
+        }
     }
-    text
+    let joined = parts.join("\\");
+    if unc {
+        format!(r"\{joined}")
+    } else if joined.len() == 2 && joined.ends_with(':') {
+        format!("{joined}\\")
+    } else {
+        joined
+    }
 }
 
 /// Whether normalized `path` equals normalized `base` or lies below it.
@@ -64,22 +84,23 @@ pub(crate) fn is_drive_root(path: &str) -> bool {
 }
 
 /// Whether the file or folder is a reparse point (junction, symlink, ...).
-pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
+pub(crate) fn is_reparse_point(metadata: &Metadata) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// Whether the entry is a directory by its attributes. Unlike `Metadata::is_dir`,
 /// this is also true for directory junctions and directory symlinks.
-pub(crate) fn has_directory_attribute(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
+pub(crate) fn has_directory_attribute(metadata: &Metadata) -> bool {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
 }
 
 /// Total size of the files below `path`, never entering reparse points.
 pub(crate) fn directory_size(path: &Path) -> u64 {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| is_reparse_point(&metadata)) {
+        return 0;
+    }
     let mut total = 0;
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {

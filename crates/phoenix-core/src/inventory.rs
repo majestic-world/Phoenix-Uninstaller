@@ -141,22 +141,28 @@ pub fn compute_size(program: &InstalledProgram, env: &Environment) -> Option<Siz
     })
 }
 
-/// The install folder when it exists and belongs to this program alone: not a
-/// drive root, a known folder or a parent of one (seen in broken entries whose
-/// `InstallLocation` is `C:\Program Files`).
+/// The install folder when it exists, is a real folder (not a junction or
+/// symlink) and belongs to this program alone.
 pub(crate) fn dedicated_install_folder<'a>(
     program: &'a InstalledProgram,
     env: &Environment,
 ) -> Option<&'a Path> {
     let location = program.install_location.as_deref()?;
-    let normalized = paths::normalize(location);
-    let shared = paths::is_drive_root(&normalized)
+    let metadata = std::fs::symlink_metadata(location).ok()?;
+    let real_folder = metadata.is_dir() && !paths::is_reparse_point(&metadata);
+    (real_folder && !is_shared_folder(location, env)).then_some(location)
+}
+
+/// A drive root, a known folder or a parent of one: never one program's own
+/// folder (seen in broken entries whose `InstallLocation` is `C:\Program Files`).
+pub(crate) fn is_shared_folder(path: &Path, env: &Environment) -> bool {
+    let normalized = paths::normalize(path);
+    paths::is_drive_root(&normalized)
         || env
             .folders
             .all()
             .iter()
-            .any(|folder| paths::is_within(&paths::normalize(folder), &normalized));
-    (!shared && location.is_dir()).then_some(location)
+            .any(|folder| paths::is_within(&paths::normalize(folder), &normalized))
 }
 
 /// Whether an uninstall entry still exists.
@@ -186,7 +192,7 @@ fn read_entry(
                 path: program.clone(),
                 index: 0,
             }),
-            _ => None,
+            UninstallCommand::WindowsInstaller { .. } | UninstallCommand::Missing { .. } => None,
         });
     Some(InstalledProgram {
         id: ProgramId::of(&location),
@@ -235,61 +241,80 @@ fn resolve_command(
     product_code: Option<String>,
     env: &Environment,
 ) -> UninstallCommand {
-    let missing = || UninstallCommand::Missing {
-        command_line: command_line.to_owned(),
-    };
-    let expanded = paths::expand_env(command_line.trim());
-    let Some((program, arguments)) = split_program(&expanded, env) else {
-        return match product_code {
-            Some(product_code) => UninstallCommand::WindowsInstaller { product_code },
-            None => missing(),
-        };
-    };
-    let is_msiexec = program
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec")
-        });
-    if is_msiexec && let Some(product_code) = find_guid(&arguments).or(product_code) {
+    if let Some(product_code) = product_code {
+        // Windows Installer products always go through msiexec, even when the
+        // entry's command line points to a wrapper.
         return UninstallCommand::WindowsInstaller { product_code };
     }
-    if program.is_file() {
-        UninstallCommand::Executable { program, arguments }
-    } else {
-        missing()
+    let expanded = paths::expand_env(command_line.trim());
+    if let Some(product_code) = msiexec_product_code(&expanded) {
+        return UninstallCommand::WindowsInstaller { product_code };
+    }
+    match split_program(&expanded, env) {
+        Some((program, arguments)) if program.is_file() => {
+            UninstallCommand::Executable { program, arguments }
+        }
+        _ => UninstallCommand::Missing {
+            command_line: command_line.to_owned(),
+        },
     }
 }
 
-/// Splits a command line into an explicit program path and its arguments.
+/// The product code of an `msiexec /I{…}` or `/X{…}` command line.
+fn msiexec_product_code(command_line: &str) -> Option<String> {
+    let (program, arguments) = match command_line.strip_prefix('"') {
+        Some(rest) => rest.split_once('"')?,
+        None => command_line.split_once(' ')?,
+    };
+    let name = Path::new(program.trim()).file_name()?.to_str()?;
+    let is_msiexec =
+        name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec");
+    if is_msiexec {
+        find_guid(arguments)
+    } else {
+        None
+    }
+}
+
+/// Splits a command line into an explicit program path and its arguments, or
+/// `None` when the program cannot be told apart safely.
 ///
-/// Quoted paths are taken as written. Unquoted paths take the longest prefix
-/// ending in `.exe` that exists, so a planted `C:\Program.exe` never wins the
-/// way it would with `CreateProcess` guessing. Bare names resolve only in the
-/// Windows folders, never in the working directory.
+/// Quoted paths are taken as written. Unquoted paths consider every prefix
+/// ending in `.exe` before the first switch (`/x`, `-x`): the longest one must
+/// exist and be the only one that exists. A planted `C:\Program.exe` never runs
+/// the way it would with `CreateProcess` guessing, and a vanished uninstaller
+/// never falls back to a shorter path. Bare names resolve only in the Windows
+/// folders, never in the working directory.
 fn split_program(command_line: &str, env: &Environment) -> Option<(PathBuf, String)> {
     if let Some(rest) = command_line.strip_prefix('"') {
         let (program, arguments) = rest.split_once('"')?;
         return Some((resolve_bare(program, env), arguments.trim().to_owned()));
     }
     let tokens: Vec<&str> = command_line.split(' ').collect();
-    let mut first_exe = None;
-    for end in (1..=tokens.len()).rev() {
-        let candidate = tokens[..end].join(" ");
-        if !candidate.to_lowercase().ends_with(".exe") {
-            continue;
-        }
-        let program = resolve_bare(&candidate, env);
-        let arguments = tokens[end..].join(" ").trim().to_owned();
-        if program.is_file() {
-            return Some((program, arguments));
-        }
-        first_exe = Some((program, arguments));
-    }
-    first_exe.or_else(|| {
-        let (program, arguments) = command_line.split_once(' ').unwrap_or((command_line, ""));
-        Some((resolve_bare(program, env), arguments.trim().to_owned()))
-    })
+    let path_tokens = tokens
+        .iter()
+        .skip(1)
+        .position(|token| token.starts_with(['/', '-']))
+        .map_or(tokens.len(), |switch| switch + 1);
+    let candidates: Vec<usize> = (1..=path_tokens)
+        .rev()
+        .filter(|&end| tokens[..end].join(" ").to_lowercase().ends_with(".exe"))
+        .collect();
+    let split_at = |end: usize| {
+        (
+            resolve_bare(&tokens[..end].join(" "), env),
+            tokens[end..].join(" ").trim().to_owned(),
+        )
+    };
+    let Some(&longest) = candidates.first() else {
+        return Some(split_at(1));
+    };
+    let existing = candidates
+        .iter()
+        .filter(|&&end| split_at(end).0.is_file())
+        .count();
+    let (program, arguments) = split_at(longest);
+    (existing == 1 && program.is_file()).then_some((program, arguments))
 }
 
 fn resolve_bare(program: &str, env: &Environment) -> PathBuf {

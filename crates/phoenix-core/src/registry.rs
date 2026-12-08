@@ -1,32 +1,43 @@
 //! Thin helpers over `windows-registry` that honor `RegistryLocation` views.
 
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, FILETIME};
 use windows::Win32::System::Registry::{HKEY, RegQueryInfoKeyW};
+use windows::core::Result as WindowsResult;
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Type};
 
 use crate::date::Date;
 use crate::env::{Hive, RegistryLocation, RegistryView};
 use crate::paths;
 
-fn hive(location: &RegistryLocation) -> &'static Key {
-    match location.hive {
+/// Opens `location` in its view, for reading or for reading and writing.
+pub(crate) fn open_with(location: &RegistryLocation, write: bool) -> WindowsResult<Key> {
+    let hive = match location.hive {
         Hive::LocalMachine => LOCAL_MACHINE,
         Hive::CurrentUser => CURRENT_USER,
-    }
-}
-
-pub(crate) fn open(location: &RegistryLocation) -> Option<Key> {
-    let mut options = hive(location).options();
+    };
+    let mut options = hive.options();
     options.read();
+    if write {
+        options.write();
+    }
     match location.view {
         RegistryView::Native => options.wow64_64(),
         RegistryView::Wow32 => options.wow64_32(),
     };
-    options.open(&location.path).ok()
+    options.open(&location.path)
 }
 
+pub(crate) fn open(location: &RegistryLocation) -> Option<Key> {
+    open_with(location, false).ok()
+}
+
+/// Whether the key exists. A key that cannot be read (access denied, ...) counts
+/// as existing: an unreadable uninstall entry must never pass for a removed one.
 pub(crate) fn exists(location: &RegistryLocation) -> bool {
-    open(location).is_some()
+    match open_with(location, false) {
+        Ok(_) => true,
+        Err(error) => error.code() != ERROR_FILE_NOT_FOUND.to_hresult(),
+    }
 }
 
 pub(crate) fn subkey_names(key: &Key) -> Vec<String> {

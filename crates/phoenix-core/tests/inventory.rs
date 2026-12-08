@@ -213,3 +213,49 @@ fn missing_executable_is_reported_as_missing() {
 
     assert_eq!(command, UninstallCommand::Missing { command_line: line });
 }
+
+#[test]
+fn windows_installer_entries_always_uninstall_through_msiexec() {
+    let t = TestEnv::new();
+    let wrapper = t.file(r"ProgramData\Package Cache\wrapper.exe");
+    t.entry("UninstallA", "{12345678-ABCD-ABCD-ABCD-1234567890AB}")
+        .string("DisplayName", "Msi App")
+        .dword("WindowsInstaller", 1)
+        .string(
+            "UninstallString",
+            &format!("\"{}\" /uninstall", wrapper.display()),
+        );
+
+    let command = load_programs(&t.env).remove(0).uninstaller;
+
+    assert_eq!(
+        command,
+        UninstallCommand::WindowsInstaller {
+            product_code: "{12345678-ABCD-ABCD-ABCD-1234567890AB}".into()
+        }
+    );
+}
+
+#[test]
+fn an_unquoted_command_with_several_existing_executable_prefixes_is_not_run() {
+    let t = TestEnv::new();
+    t.file(r"Apps\Tool.exe");
+    let real = t.file(r"Apps\Tool.exe Suite\uninstall.exe");
+    let line = format!("{} /x", real.display());
+
+    let command = command_for(&t, &line);
+
+    assert_eq!(command, UninstallCommand::Missing { command_line: line });
+}
+
+#[test]
+fn an_unquoted_command_whose_executable_is_gone_never_falls_back_to_a_shorter_one() {
+    let t = TestEnv::new();
+    t.file(r"Apps\Tool.exe");
+    let gone = t.path(r"Apps\Tool.exe Suite\uninstall.exe");
+    let line = format!("{} /x", gone.display());
+
+    let command = command_for(&t, &line);
+
+    assert_eq!(command, UninstallCommand::Missing { command_line: line });
+}

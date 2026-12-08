@@ -1,5 +1,6 @@
 mod common;
 
+use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,7 +81,7 @@ fn a_junction_is_removed_as_a_link_and_its_target_is_kept() {
 
     let report = remove(&t, &[path_leftover(&link, LeftoverKind::Folder)]);
 
-    assert_eq!(report.items[0].1, RemovalResult::Removed);
+    assert_eq!(report.items[0].1, RemovalResult::Unlinked);
     assert!(
         std::fs::symlink_metadata(&link).is_err(),
         "link still exists"
@@ -192,7 +193,7 @@ fn registry_keys_are_backed_up_before_they_are_deleted() {
 fn a_failure_does_not_stop_the_other_removals() {
     let t = TestEnv::new();
     let locked = t.file(r"ProgramData\locked.dat");
-    let _lock = std::fs::OpenOptions::new()
+    let _lock = OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(&locked)
@@ -218,4 +219,86 @@ fn a_failure_does_not_stop_the_other_removals() {
         report.backup_folder, None,
         "no backup folder without registry removals"
     );
+}
+
+fn leftover_of(program: &phoenix_core::inventory::InstalledProgram, path: &Path) -> Leftover {
+    Leftover {
+        program: program.id.clone(),
+        ..path_leftover(path, LeftoverKind::Folder)
+    }
+}
+
+#[test]
+fn a_program_reinstalled_before_the_removal_keeps_its_folder() {
+    let t = TestEnv::new();
+    let install = dir_with_file(&t, r"Program Files\Comeback");
+    let exe = t.file(r"Program Files\Comeback\unins.exe");
+    t.entry("UninstallA", "Comeback")
+        .string("DisplayName", "Comeback")
+        .string("InstallLocation", &install.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+
+    let report = remove(&t, &[leftover_of(&program, &install)]);
+
+    assert_eq!(
+        report.items[0].1,
+        RemovalResult::Refused(Refusal::OtherProgram)
+    );
+    assert!(install.join("data.txt").exists());
+}
+
+#[test]
+fn an_orphan_entry_does_not_protect_its_own_folder() {
+    let t = TestEnv::new();
+    let install = dir_with_file(&t, r"Program Files\Orphaned");
+    let gone = t.path(r"Program Files\Orphaned\gone.exe");
+    t.entry("UninstallA", "Orphaned")
+        .string("DisplayName", "Orphaned")
+        .string("InstallLocation", &install.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", gone.display()));
+    let program = load_programs(&t.env).remove(0);
+
+    let report = remove(&t, &[leftover_of(&program, &install)]);
+
+    assert_eq!(report.items[0].1, RemovalResult::Removed);
+}
+
+#[test]
+fn a_parent_turned_into_a_junction_is_followed_before_the_guard_decides() {
+    let t = TestEnv::new();
+    let system = dir_with_file(&t, r"Windows\System32\Vendor");
+    let link = t.path(r"Users\Tester\AppData\Roaming\Vendor");
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(system.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let report = remove(
+        &t,
+        &[path_leftover(&link.join("Vendor"), LeftoverKind::Folder)],
+    );
+
+    assert_eq!(
+        report.items[0].1,
+        RemovalResult::Refused(Refusal::SystemFolder)
+    );
+    assert!(system.join("data.txt").exists());
+}
+
+#[test]
+fn removals_in_the_same_second_never_share_a_backup_folder() {
+    let t = TestEnv::new();
+    let mut folders = Vec::new();
+    for name in ["First", "Second"] {
+        let key = format!(r"SoftwareA\{name}\Same");
+        t.registry.create(&key);
+        let report = remove(&t, &[key_leftover(t.registry.location(&key))]);
+        folders.push(report.backup_folder.expect("backup folder"));
+    }
+
+    assert_ne!(folders[0], folders[1]);
 }

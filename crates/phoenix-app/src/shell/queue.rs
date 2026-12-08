@@ -162,7 +162,11 @@ impl Shell {
                     cx.listener(move |this, _, _, cx| this.ignore(index, cx)),
                 ),
             ],
-            _ => Vec::new(),
+            ItemStatus::Waiting
+            | ItemStatus::Removed { .. }
+            | ItemStatus::OrphanToScan
+            | ItemStatus::Failed { .. }
+            | ItemStatus::Ignored => Vec::new(),
         };
         div()
             .flex()

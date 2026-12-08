@@ -1,5 +1,7 @@
 //! The programs screen: toolbar, list and side panel.
 
+use std::ops::Range;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -101,7 +103,7 @@ impl Shell {
         uniform_list(
             "programs",
             self.list.visible_len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(|this, range: Range<usize>, _window, cx| {
                 range
                     .map(|index| this.render_row(this.list.visible_at(index), cx))
                     .collect::<Vec<_>>()

@@ -1,11 +1,12 @@
 mod common;
 
+use std::path::Path;
 use std::process::Command;
 
 use common::TestEnv;
 use phoenix_core::inventory::{IconSource, SizeSource, compute_size, load_icon, load_programs};
 
-fn junction(link: &std::path::Path, target: &std::path::Path) {
+fn junction(link: &Path, target: &Path) {
     let status = Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(link)
@@ -107,4 +108,22 @@ fn no_icon_for_a_file_without_icons() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn an_install_folder_that_is_a_junction_is_not_measured() {
+    let t = TestEnv::new();
+    let target = t.path("Elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("big.dat"), vec![0u8; 1000]).unwrap();
+    let link = t.path(r"Program Files\Linked App");
+    junction(&link, &target);
+    let exe = t.file(r"Program Files\X\u.exe");
+    t.entry("UninstallA", "Linked")
+        .string("DisplayName", "Linked App")
+        .string("InstallLocation", &link.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+
+    assert_eq!(compute_size(&program, &t.env), None);
 }

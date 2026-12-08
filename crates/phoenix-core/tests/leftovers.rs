@@ -371,3 +371,79 @@ fn the_uninstaller_folder_is_offered_only_when_it_belongs_to_the_program() {
         (Confidence::Medium, Reason::RelatedFolder)
     );
 }
+
+#[test]
+fn a_shared_install_location_is_not_evidence() {
+    let t = TestEnv::new();
+    let program_files = t.env.folders.program_files.display().to_string();
+    let exe = t.file(r"Program Files\Broken Entry\unins.exe");
+    t.entry("UninstallA", "Broken")
+        .string("DisplayName", "Broken Entry")
+        .string("InstallLocation", &program_files)
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+    let snapshot = ProgramSnapshot::of(&program, &t.env);
+    let other = t.env.folders.start_menu_programs.join("Other Tool.lnk");
+    shortcut(&other, &t.path(r"Program Files\Other Tool\tool.exe"));
+    let key = t.registry.create(r"SoftwareA\Other Tool");
+    key.set_string(
+        "InstallDir",
+        t.path(r"Program Files\Other Tool").display().to_string(),
+    )
+    .unwrap();
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert_eq!(snapshot.install_location, None);
+    assert!(
+        find_path(&leftovers, &other).is_none(),
+        "another program's shortcut was offered"
+    );
+    assert!(find_key(&leftovers, &t.registry.location(r"SoftwareA\Other Tool")).is_none());
+}
+
+#[test]
+fn shortcuts_into_a_shared_icon_folder_are_not_offered() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\Phoenix Demo App\unins000.exe");
+    let icons = t.file(r"ProgramData\Shared Icons\demo.ico");
+    t.entry("UninstallA", "Target")
+        .string("DisplayName", "Phoenix Demo App")
+        .string(
+            "InstallLocation",
+            &t.path(r"Program Files\Phoenix Demo App")
+                .display()
+                .to_string(),
+        )
+        .string("DisplayIcon", &icons.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+    let snapshot = ProgramSnapshot::of(&program, &t.env);
+    let third_party = t.env.folders.desktop.join("Viewer.lnk");
+    shortcut(
+        &third_party,
+        &t.path(r"ProgramData\Shared Icons\viewer.exe"),
+    );
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert!(find_path(&leftovers, &third_party).is_none());
+}
+
+#[test]
+fn a_name_also_used_by_an_installed_edition_gets_lower_confidence() {
+    let t = TestEnv::new();
+    let snapshot = demo(&t);
+    let pro_exe = t.file(r"Program Files\Phoenix Demo App Pro\u.exe");
+    t.entry("UninstallA", "Pro")
+        .string("DisplayName", "Phoenix Demo App Pro")
+        .string("UninstallString", &format!("\"{}\"", pro_exe.display()));
+    let shared = dir(&t, r"Users\Tester\AppData\Roaming\Phoenix Demo App");
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert_eq!(
+        find_path(&leftovers, &shared).map(|l| l.confidence),
+        Some(Confidence::Low)
+    );
+}

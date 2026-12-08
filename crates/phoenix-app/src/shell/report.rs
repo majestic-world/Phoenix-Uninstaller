@@ -70,7 +70,9 @@ impl Shell {
                     .gap_1()
                     .children(report.items.iter().map(|(item, result)| {
                         let (icon, tone) = match result {
-                            RemovalResult::Removed => (IconName::CircleCheck, theme::ACCENT),
+                            RemovalResult::Removed | RemovalResult::Unlinked => {
+                                (IconName::CircleCheck, theme::ACCENT)
+                            }
                             RemovalResult::AlreadyGone => (IconName::CircleCheck, theme::MUTED),
                             RemovalResult::Refused(_) => (IconName::Ban, theme::WARNING),
                             RemovalResult::Failed(_) => (IconName::CircleX, theme::DANGER),

@@ -369,7 +369,7 @@ mod review {
         let review = flow.review_mut().unwrap();
         review.toggle(1);
         assert!(review.is_selected(1));
-        assert_eq!(review.remove_label(), "Remover selecionados (1)");
+        assert_eq!(review.remove_label(), "Remover 1 item");
         review.toggle(1);
         assert_eq!(review.selected_count(), 0);
 
@@ -483,7 +483,7 @@ mod removal {
         let report = RemovalReport {
             items: vec![
                 (item.clone(), RemovalResult::Removed),
-                (item.clone(), RemovalResult::Removed),
+                (item.clone(), RemovalResult::Unlinked),
                 (item.clone(), RemovalResult::AlreadyGone),
                 (item.clone(), RemovalResult::Refused(Refusal::OtherProgram)),
                 (item.clone(), RemovalResult::Failed("em uso".into())),

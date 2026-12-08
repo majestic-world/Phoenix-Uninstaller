@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use phoenix_core::env::{Environment, Hive, KnownFolders, RegistryLocation, RegistryView};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+use windows::core::HSTRING;
 use windows_registry::{CURRENT_USER, Key};
 
 const TEST_ROOT: &str = r"Software\PhoenixUninstallerTests";
@@ -53,14 +55,9 @@ impl Drop for TestRegistry {
         let _ = CURRENT_USER.remove_tree(&self.path);
         // Remove the shared parent once the last test is done; RegDeleteKeyW
         // refuses while another test still has a subtree there.
-        let parent = windows::core::HSTRING::from(TEST_ROOT);
+        let parent = HSTRING::from(TEST_ROOT);
         // SAFETY: plain call with a borrowed, NUL-terminated string.
-        let _ = unsafe {
-            windows::Win32::System::Registry::RegDeleteKeyW(
-                windows::Win32::System::Registry::HKEY_CURRENT_USER,
-                &parent,
-            )
-        };
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &parent) };
     }
 }
 

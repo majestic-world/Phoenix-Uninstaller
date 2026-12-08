@@ -13,9 +13,9 @@ use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFilesCommon, FOLDERID_ProgramFilesCommonX86, FOLDERID_ProgramFilesX86,
     FOLDERID_Programs, FOLDERID_Public, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData,
     FOLDERID_StartMenu, FOLDERID_UserProgramFiles, FOLDERID_Videos, FOLDERID_Windows,
-    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
 };
-use windows::core::GUID;
+use windows::core::{GUID, Result as WindowsResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hive {
@@ -162,7 +162,7 @@ impl KnownFolders {
         ]
     }
 
-    fn system() -> windows::core::Result<Self> {
+    fn system() -> WindowsResult<Self> {
         Ok(Self {
             program_files: known_folder(&FOLDERID_ProgramFiles)?,
             program_files_x86: known_folder(&FOLDERID_ProgramFilesX86)?,
@@ -192,10 +192,10 @@ impl KnownFolders {
     }
 }
 
-fn known_folder(id: &GUID) -> windows::core::Result<PathBuf> {
+fn known_folder(id: &GUID) -> WindowsResult<PathBuf> {
     // SAFETY: the returned buffer is copied and then freed with CoTaskMemFree.
     unsafe {
-        let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
+        let raw = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None)?;
         let path = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast()));
         Ok(PathBuf::from(
@@ -219,9 +219,7 @@ const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 
 impl Environment {
     /// The real system: HKLM (64 and 32-bit views) and HKCU.
-    pub fn system() -> windows::core::Result<Self> {
-        use Hive::{CurrentUser, LocalMachine};
-        use RegistryView::{Native, Wow32};
+    pub fn system() -> WindowsResult<Self> {
         let folders = KnownFolders::system()?;
         let backup_dir = folders
             .local_app_data
@@ -229,15 +227,19 @@ impl Environment {
             .join("backups");
         Ok(Self {
             uninstall_roots: vec![
-                RegistryLocation::new(LocalMachine, Native, UNINSTALL),
-                RegistryLocation::new(LocalMachine, Wow32, UNINSTALL),
-                RegistryLocation::new(CurrentUser, Native, UNINSTALL),
+                RegistryLocation::new(Hive::LocalMachine, RegistryView::Native, UNINSTALL),
+                RegistryLocation::new(Hive::LocalMachine, RegistryView::Wow32, UNINSTALL),
+                RegistryLocation::new(Hive::CurrentUser, RegistryView::Native, UNINSTALL),
             ],
             software_roots: vec![
-                RegistryLocation::new(LocalMachine, Native, "SOFTWARE"),
-                RegistryLocation::new(LocalMachine, Wow32, "SOFTWARE"),
-                RegistryLocation::new(CurrentUser, Native, "SOFTWARE"),
-                RegistryLocation::new(CurrentUser, Native, r"SOFTWARE\WOW6432Node"),
+                RegistryLocation::new(Hive::LocalMachine, RegistryView::Native, "SOFTWARE"),
+                RegistryLocation::new(Hive::LocalMachine, RegistryView::Wow32, "SOFTWARE"),
+                RegistryLocation::new(Hive::CurrentUser, RegistryView::Native, "SOFTWARE"),
+                RegistryLocation::new(
+                    Hive::CurrentUser,
+                    RegistryView::Native,
+                    r"SOFTWARE\WOW6432Node",
+                ),
             ],
             folders,
             backup_dir,

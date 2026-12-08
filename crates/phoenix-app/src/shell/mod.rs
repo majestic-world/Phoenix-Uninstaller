@@ -358,7 +358,11 @@ impl Render for Shell {
         let overlay = match self.flow.screen() {
             Screen::ConfirmUninstall(programs) => Some(self.render_confirm_uninstall(programs, cx)),
             Screen::ConfirmRemoval(review) => Some(self.render_confirm_removal(review, cx)),
-            _ => None,
+            Screen::Programs
+            | Screen::Queue(_)
+            | Screen::Review(_)
+            | Screen::Removing(_)
+            | Screen::Report(_) => None,
         };
         div()
             .relative()

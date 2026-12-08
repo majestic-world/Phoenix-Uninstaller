@@ -180,7 +180,7 @@ impl Review {
     pub fn remove_label(&self) -> String {
         match self.selected.len() {
             0 => "Remover selecionados".to_owned(),
-            count => format!("Remover selecionados ({count})"),
+            count => format!("Remover {}", plural(count, "item", "itens")),
         }
     }
 }
@@ -231,7 +231,11 @@ impl Flow {
         match std::mem::replace(&mut self.screen, Screen::Programs) {
             Screen::ConfirmUninstall(_) => {}
             Screen::ConfirmRemoval(review) => self.screen = Screen::Review(review),
-            other => self.screen = other,
+            screen @ (Screen::Programs
+            | Screen::Queue(_)
+            | Screen::Review(_)
+            | Screen::Removing(_)
+            | Screen::Report(_)) => self.screen = screen,
         }
     }
 
@@ -366,8 +370,13 @@ impl Flow {
                 self.screen = Screen::Removing(review);
                 selected
             }
-            other => {
-                self.screen = other;
+            screen @ (Screen::Programs
+            | Screen::ConfirmUninstall(_)
+            | Screen::Queue(_)
+            | Screen::Review(_)
+            | Screen::Removing(_)
+            | Screen::Report(_)) => {
+                self.screen = screen;
                 Vec::new()
             }
         }
@@ -382,7 +391,12 @@ impl Flow {
     pub fn review_mut(&mut self) -> Option<&mut Review> {
         match &mut self.screen {
             Screen::Review(review) => Some(review),
-            _ => None,
+            Screen::Programs
+            | Screen::ConfirmUninstall(_)
+            | Screen::Queue(_)
+            | Screen::ConfirmRemoval(_)
+            | Screen::Removing(_)
+            | Screen::Report(_) => None,
         }
     }
 
@@ -392,7 +406,10 @@ impl Flow {
             Screen::Queue(_) => self.queue_complete(),
             Screen::Review(review) => !review.scanning,
             Screen::Report(_) => true,
-            _ => false,
+            Screen::Programs
+            | Screen::ConfirmUninstall(_)
+            | Screen::ConfirmRemoval(_)
+            | Screen::Removing(_) => false,
         };
         if over {
             self.screen = Screen::Programs;
@@ -402,7 +419,12 @@ impl Flow {
     fn item_mut(&mut self, index: usize) -> Option<&mut QueueItem> {
         match &mut self.screen {
             Screen::Queue(items) => items.get_mut(index),
-            _ => None,
+            Screen::Programs
+            | Screen::ConfirmUninstall(_)
+            | Screen::Review(_)
+            | Screen::ConfirmRemoval(_)
+            | Screen::Removing(_)
+            | Screen::Report(_) => None,
         }
     }
 }
@@ -458,6 +480,7 @@ pub fn refusal_label(refusal: Refusal) -> &'static str {
 pub fn result_label(result: &RemovalResult) -> String {
     match result {
         RemovalResult::Removed => "Removido".to_owned(),
+        RemovalResult::Unlinked => "Link removido; o destino foi preservado".to_owned(),
         RemovalResult::AlreadyGone => "Já não existia".to_owned(),
         RemovalResult::Refused(refusal) => format!("Recusado: {}", refusal_label(*refusal)),
         RemovalResult::Failed(reason) => format!("Falhou: {reason}"),
@@ -475,7 +498,7 @@ pub fn report_summary(report: &RemovalReport) -> Vec<String> {
     };
     [
         (
-            count(|r| *r == RemovalResult::Removed),
+            count(|r| matches!(r, RemovalResult::Removed | RemovalResult::Unlinked)),
             "item removido",
             "itens removidos",
         ),

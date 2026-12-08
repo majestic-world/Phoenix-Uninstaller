@@ -2,6 +2,7 @@
 //! Recycle Bin, registry keys are exported to `.reg` before deletion, and every
 //! item is checked again by the guard right before it is touched.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,21 +12,23 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE,
     FOFX_RECYCLEONDELETE, FOLDERID_System, FileOperation, IFileOperation, IShellItem,
-    KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetKnownFolderPath,
+    KF_FLAG_DONT_VERIFY, SHCreateItemFromParsingName, SHGetKnownFolderPath,
 };
-use windows::core::HSTRING;
-use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+use windows::core::{HSTRING, Result as WindowsResult};
 
 use crate::com::Apartment;
 use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
 use crate::guard::{Guard, Refusal};
-use crate::inventory::InstalledProgram;
+use crate::inventory::{InstalledProgram, UninstallCommand};
 use crate::leftovers::{Leftover, Location};
 use crate::{paths, registry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemovalResult {
+    /// Moved to the Recycle Bin, or deleted from the registry after a backup.
     Removed,
+    /// A junction or symbolic link was removed; the folder it pointed to is untouched.
+    Unlinked,
     /// Nothing to remove anymore.
     AlreadyGone,
     /// The guard refused it at removal time.
@@ -41,7 +44,9 @@ pub struct RemovalReport {
 }
 
 /// Removes `items` one by one; a failure never stops the others. `installed` is
-/// the current inventory: install folders of programs that stay installed are protected.
+/// the current inventory: install folders of programs that stay installed are
+/// protected, including a program reinstalled since the scan. Only orphan
+/// entries being cleaned (their uninstaller is missing) do not protect their folder.
 pub fn remove_leftovers(
     items: &[Leftover],
     installed: &[InstalledProgram],
@@ -50,7 +55,10 @@ pub fn remove_leftovers(
     let _apartment = Apartment::enter();
     let staying: Vec<InstalledProgram> = installed
         .iter()
-        .filter(|program| !items.iter().any(|item| item.program == program.id))
+        .filter(|program| {
+            let orphan = matches!(program.uninstaller, UninstallCommand::Missing { .. });
+            !(orphan && items.iter().any(|item| item.program == program.id))
+        })
         .cloned()
         .collect();
     let guard = Guard::new(env, &staying);
@@ -75,10 +83,14 @@ fn remove_path(path: &Path, guard: &Guard) -> RemovalResult {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return RemovalResult::AlreadyGone;
     };
-    if let Err(refusal) = guard.check_path(path) {
+    if let Err(refusal) = guard
+        .check_path(path)
+        .and_then(|()| check_real_path(path, guard))
+    {
         return RemovalResult::Refused(refusal);
     }
-    let removed = if paths::is_reparse_point(&metadata) {
+    let link = paths::is_reparse_point(&metadata);
+    let removed = if link {
         // Only the link goes; the folder it points to is never entered.
         if paths::has_directory_attribute(&metadata) {
             std::fs::remove_dir(path)
@@ -90,14 +102,30 @@ fn remove_path(path: &Path, guard: &Guard) -> RemovalResult {
         recycle(path).map_err(|error| error.message())
     };
     match removed {
-        Ok(()) if std::fs::symlink_metadata(path).is_err() => RemovalResult::Removed,
-        Ok(()) => RemovalResult::Failed("o item continua no lugar".to_owned()),
+        Ok(()) if std::fs::symlink_metadata(path).is_ok() => {
+            RemovalResult::Failed("o item continua no lugar".to_owned())
+        }
+        Ok(()) if link => RemovalResult::Unlinked,
+        Ok(()) => RemovalResult::Removed,
         Err(reason) => RemovalResult::Failed(reason),
     }
 }
 
+/// Checks where the item really is: a parent folder may have become a junction
+/// since the scan. The item itself is not resolved, since a link is removed as a link.
+fn check_real_path(path: &Path, guard: &Guard) -> Result<(), Refusal> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(real_parent) => guard.check_path(&real_parent.join(name)),
+        // The parent vanished or is unreadable: the removal itself will fail.
+        Err(_) => Ok(()),
+    }
+}
+
 /// Moves a file or folder to the Recycle Bin without any shell dialog.
-fn recycle(path: &Path) -> windows::core::Result<()> {
+fn recycle(path: &Path) -> WindowsResult<()> {
     // SAFETY: COM objects are released when dropped; the path outlives the calls.
     unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -136,21 +164,11 @@ fn remove_key(key: &RegistryLocation, guard: &Guard, backups: &mut Backups) -> R
     }
 }
 
-fn delete_tree(key: &RegistryLocation) -> windows::core::Result<()> {
+fn delete_tree(key: &RegistryLocation) -> WindowsResult<()> {
     let parent = key
         .parent()
         .unwrap_or_else(|| RegistryLocation::new(key.hive, key.view, ""));
-    let hive = match key.hive {
-        Hive::LocalMachine => LOCAL_MACHINE,
-        Hive::CurrentUser => CURRENT_USER,
-    };
-    let mut options = hive.options();
-    options.read().write();
-    match key.view {
-        RegistryView::Native => options.wow64_64(),
-        RegistryView::Wow32 => options.wow64_32(),
-    };
-    options.open(&parent.path)?.remove_tree(key.name())
+    registry::open_with(&parent, true)?.remove_tree(key.name())
 }
 
 /// `.reg` exports for one removal, in a folder named after the current time.
@@ -173,8 +191,7 @@ impl Backups {
         let folder = match &self.folder {
             Some(folder) => folder.clone(),
             None => {
-                let folder = self.root.join(timestamp());
-                std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+                let folder = new_backup_folder(&self.root)?;
                 self.folder = Some(folder.clone());
                 folder
             }
@@ -208,12 +225,33 @@ impl Backups {
 fn system_tool(name: &str) -> Result<PathBuf, String> {
     // SAFETY: the returned buffer is copied and then freed with CoTaskMemFree.
     unsafe {
-        let raw = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None)
+        let raw = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DONT_VERIFY, None)
             .map_err(|error| error.message())?;
         let system = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast()));
         Ok(PathBuf::from(system.map_err(|error| error.to_string())?).join(name))
     }
+}
+
+/// A folder named after the current time that no other removal uses, even one
+/// started in the same second by another instance.
+fn new_backup_folder(root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let stamp = timestamp();
+    for attempt in 1.. {
+        let name = if attempt == 1 {
+            stamp.clone()
+        } else {
+            format!("{stamp}-{attempt}")
+        };
+        let folder = root.join(name);
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    unreachable!("attempts are unbounded")
 }
 
 fn timestamp() -> String {

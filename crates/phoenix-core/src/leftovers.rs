@@ -1,6 +1,7 @@
 //! Leftover scan: what an uninstalled program left behind. Nothing here removes
 //! anything; every result is filtered by the guard before it is returned.
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{
@@ -12,7 +13,7 @@ use windows::core::{HSTRING, Interface};
 use crate::com::Apartment;
 use crate::env::{Environment, RegistryLocation};
 use crate::guard::Guard;
-use crate::inventory::{InstalledProgram, ProgramId};
+use crate::inventory::{InstalledProgram, ProgramId, guid};
 use crate::matching::{NameMatch, ProductNames, is_publisher_name, match_name, normalize_item};
 use crate::uninstall::ProgramSnapshot;
 use crate::{paths, registry};
@@ -120,8 +121,8 @@ pub fn scan_leftovers(
         }
     }
     found.sort_by(|a, b| {
-        (a.kind, std::cmp::Reverse(a.confidence))
-            .cmp(&(b.kind, std::cmp::Reverse(b.confidence)))
+        (a.kind, Reverse(a.confidence))
+            .cmp(&(b.kind, Reverse(b.confidence)))
             .then_with(|| location_text(&a.location).cmp(&location_text(&b.location)))
     });
     found
@@ -134,7 +135,10 @@ struct Scan<'a> {
     /// Normalized display names of the other installed programs.
     other_names: Vec<String>,
     install: Option<String>,
-    /// Normalized install folder and related folders: shortcut targets inside them are leftovers.
+    /// Related folders that belong to this program (see `owned_related_folders`).
+    owned_related: Vec<PathBuf>,
+    /// Normalized install folder and owned related folders: shortcut targets
+    /// inside them are leftovers.
     program_folders: Vec<String>,
     known_folders: Vec<String>,
 }
@@ -146,21 +150,18 @@ impl<'a> Scan<'a> {
         env: &'a Environment,
     ) -> Self {
         let names = ProductNames::new(&snapshot.name, snapshot.publisher.as_deref());
+        // Every other program counts, editions included: a folder that "Product
+        // Pro" may use too must not look like a sure leftover of "Product".
         let other_names = others
             .iter()
             .map(|other| ProductNames::new(&other.name, None).product)
-            .filter(|other| !other.contains(names.product.as_str()))
             .collect();
         let install = snapshot.install_location.as_deref().map(paths::normalize);
+        let owned_related = owned_related_folders(snapshot, &names);
         let program_folders = install
             .iter()
             .cloned()
-            .chain(
-                snapshot
-                    .related_folders
-                    .iter()
-                    .map(|folder| paths::normalize(folder)),
-            )
+            .chain(owned_related.iter().map(|folder| paths::normalize(folder)))
             .collect();
         Self {
             snapshot,
@@ -168,6 +169,7 @@ impl<'a> Scan<'a> {
             env,
             other_names,
             install,
+            owned_related,
             program_folders,
             known_folders: env
                 .folders
@@ -209,25 +211,7 @@ impl<'a> Scan<'a> {
                 Reason::InstallFolder,
             ));
         }
-        // The uninstaller or icon may live in a shared folder (a tools folder, a
-        // cache of many installers): offer it only when it is named after the
-        // program or is a per-product cache folder named by a GUID.
-        let owned = |folder: &&PathBuf| {
-            folder
-                .file_name()
-                .map(|name| name.to_string_lossy())
-                .is_some_and(|name| {
-                    crate::inventory::guid(&name).is_some()
-                        || match_name(&self.names, &name).is_some()
-                })
-        };
-        for folder in self
-            .snapshot
-            .related_folders
-            .iter()
-            .filter(|path| path.is_dir())
-            .filter(owned)
-        {
+        for folder in self.owned_related.iter().filter(|path| path.is_dir()) {
             found.push(self.leftover(
                 LeftoverKind::Folder,
                 Location::Path(folder.clone()),
@@ -475,6 +459,24 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// Related folders (uninstaller, icon) that belong to the program. They may
+/// live in a shared folder (a tools folder, an icon library, a cache of many
+/// installers), so only folders named after the program or by a GUID (a
+/// per-product package cache) count.
+fn owned_related_folders(snapshot: &ProgramSnapshot, names: &ProductNames) -> Vec<PathBuf> {
+    snapshot
+        .related_folders
+        .iter()
+        .filter(|folder| {
+            folder
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .is_some_and(|name| guid(&name).is_some() || match_name(names, &name).is_some())
+        })
+        .cloned()
+        .collect()
+}
+
 /// Score bands; below the minimum an item is not offered.
 fn confidence(score: i32) -> Option<Confidence> {
     match score {
@@ -487,7 +489,7 @@ fn confidence(score: i32) -> Option<Confidence> {
 
 /// Drops items inside another offered item and keeps the strongest duplicate.
 fn outermost(mut found: Vec<Leftover>) -> Vec<Leftover> {
-    found.sort_by_key(|leftover| std::cmp::Reverse(leftover.confidence));
+    found.sort_by_key(|leftover| Reverse(leftover.confidence));
     let mut kept: Vec<Leftover> = Vec::new();
     for leftover in found {
         let covered = kept
@@ -507,7 +509,9 @@ fn contains(outer: &Location, inner: &Location) -> bool {
             paths::is_within(&paths::normalize(inner), &paths::normalize(outer))
         }
         (Location::Registry(outer), Location::Registry(inner)) => inner.is_within(outer),
-        _ => false,
+        (Location::Path(_), Location::Registry(_)) | (Location::Registry(_), Location::Path(_)) => {
+            false
+        }
     }
 }
 

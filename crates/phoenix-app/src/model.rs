@@ -1,5 +1,6 @@
 //! Screen state independent of GPUI.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use phoenix_core::date::Date;
@@ -39,15 +40,18 @@ impl SizeFilter {
         }
     }
 
+    /// `< 100 MB`, `[100 MB, 1 GB)`, `[1 GB, 10 GB]` and `> 10 GB`.
     fn accepts(self, size: Option<Size>) -> bool {
-        let range = match self {
-            Self::Any => return true,
-            Self::Under100Mb => 0..100 * MB,
-            Self::From100MbTo1Gb => 100 * MB..GB,
-            Self::From1To10Gb => GB..10 * GB,
-            Self::Over10Gb => 10 * GB..u64::MAX,
+        let Some(bytes) = size.map(|size| size.bytes) else {
+            return self == Self::Any;
         };
-        size.is_some_and(|size| range.contains(&size.bytes))
+        match self {
+            Self::Any => true,
+            Self::Under100Mb => bytes < 100 * MB,
+            Self::From100MbTo1Gb => (100 * MB..GB).contains(&bytes),
+            Self::From1To10Gb => (GB..=10 * GB).contains(&bytes),
+            Self::Over10Gb => bytes > 10 * GB,
+        }
     }
 }
 
@@ -284,13 +288,11 @@ impl ProgramList {
         match self.sort {
             SortOrder::Name => order.sort_by_cached_key(|&i| name(i)),
             SortOrder::Size => order.sort_by_cached_key(|&i| {
-                (
-                    std::cmp::Reverse(programs[i].size.map(|size| size.bytes)),
-                    name(i),
-                )
+                (Reverse(programs[i].size.map(|size| size.bytes)), name(i))
             }),
-            SortOrder::InstallDate => order
-                .sort_by_cached_key(|&i| (std::cmp::Reverse(programs[i].install_date), name(i))),
+            SortOrder::InstallDate => {
+                order.sort_by_cached_key(|&i| (Reverse(programs[i].install_date), name(i)))
+            }
         }
         self.order = order;
         self.refilter();

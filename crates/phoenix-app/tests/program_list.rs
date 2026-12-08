@@ -224,3 +224,21 @@ fn recent_lists_the_three_newest_with_relative_dates() {
         ]
     );
 }
+
+#[test]
+fn band_limits_belong_to_the_band_that_names_them() {
+    let mut list = ProgramList::new(
+        vec![
+            program("Ten", Some(10 * GB), None),
+            program("Hundred", Some(100 * MB), None),
+        ],
+        today(),
+    );
+
+    list.set_size_filter(SizeFilter::From1To10Gb);
+    assert_eq!(visible(&list), ["Ten"]);
+    list.set_size_filter(SizeFilter::Over10Gb);
+    assert!(visible(&list).is_empty());
+    list.set_size_filter(SizeFilter::From100MbTo1Gb);
+    assert_eq!(visible(&list), ["Hundred"]);
+}

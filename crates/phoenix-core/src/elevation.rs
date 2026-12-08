@@ -1,14 +1,15 @@
 //! Process elevation. GPUI embeds its own `asInvoker` manifest, so elevation is
 //! requested at startup by relaunching the executable with the `runas` verb.
 
+use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// Whether the current process token is elevated.
 pub fn is_elevated() -> bool {
@@ -53,7 +54,7 @@ pub fn relaunch_elevated() -> RelaunchOutcome {
         .skip(1)
         .map(|arg| quote_argument(&arg))
         .collect();
-    let params = wide(std::ffi::OsStr::new(&params.join(" ")));
+    let params = wide(OsStr::new(&params.join(" ")));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
@@ -71,7 +72,15 @@ pub fn relaunch_elevated() -> RelaunchOutcome {
     }
 }
 
-fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
+/// Shows a blocking error dialog; used before any window exists.
+pub fn show_error(title: &str, text: &str) {
+    let title = HSTRING::from(title);
+    let text = HSTRING::from(text);
+    // SAFETY: both strings outlive the call; no owner window.
+    unsafe { MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR) };
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
 }
 

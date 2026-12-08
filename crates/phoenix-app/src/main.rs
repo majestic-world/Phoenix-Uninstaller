@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+use std::borrow::Cow;
+
 mod shell;
 mod theme;
 
@@ -14,7 +16,7 @@ assets::icon_assets!(ExtraIcons, [Trash]);
 struct AppAssets;
 
 impl AssetSource for AppAssets {
-    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match ExtraIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => assets::Assets.load(path),
@@ -38,7 +40,13 @@ fn ensure_elevated() -> bool {
     match elevation::relaunch_elevated() {
         RelaunchOutcome::Started | RelaunchOutcome::Declined => false,
         RelaunchOutcome::Failed(reason) => {
-            eprintln!("failed to request elevation: {reason}");
+            elevation::show_error(
+                "Phoenix Uninstaller",
+                &format!(
+                    "Não foi possível pedir permissão de administrador. O Phoenix Uninstaller \
+                     precisa dela para desinstalar programas e remover restos.\n\nDetalhe: {reason}"
+                ),
+            );
             false
         }
     }

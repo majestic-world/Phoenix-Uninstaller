@@ -167,3 +167,16 @@ fn allows_vendor_keys_and_uninstall_entries() {
         "not an uninstall root of this environment"
     );
 }
+
+#[test]
+fn dot_segments_are_resolved_before_checking() {
+    let t = TestEnv::new();
+    let guard = guard(&t);
+    let sneaky = t
+        .env
+        .folders
+        .program_files
+        .join(r"Vendor\..\..\Windows\System32");
+
+    assert_eq!(guard.check_path(&sneaky), Err(Refusal::SystemFolder));
+}
