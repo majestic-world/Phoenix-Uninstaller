@@ -32,6 +32,7 @@ const ICON_PIXELS: u32 = 48;
 
 /// The search field has more vertical room than the native caption controls.
 const HEADER_HEIGHT: Pixels = px(64.);
+const CONTENT_INSET: Rems = rems(2.);
 
 /// Diameter of the progress ring; `RING_ARC` is drawn for this size.
 const RING: f32 = 184.;
@@ -327,36 +328,40 @@ impl Shell {
             .relative()
             .flex_none()
             .h(HEADER_HEIGHT)
+            .child(TitleBar::new())
             .child(
-                TitleBar::new().child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(theme::ACCENT))
-                        .child("Phoenix Uninstaller"),
-                ),
-            )
-            .children(matches!(self.flow.screen(), Screen::Programs).then(|| {
-                let input = Input::new(&self.search)
-                    .large()
-                    .focus_bordered(false)
-                    .cleanable(true)
-                    .prefix(Icon::new(IconName::Search));
                 div()
                     .absolute()
                     .inset_0()
+                    .mt(px(10.))
+                    .px(CONTENT_INSET)
                     .flex()
                     .items_center()
-                    .justify_center()
                     .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::ACCENT))
+                            .child("Phoenix Uninstaller"),
+                    )
+                    .children(matches!(self.flow.screen(), Screen::Programs).then(|| {
+                        let input = Input::new(&self.search)
+                            .large()
+                            .focus_bordered(false)
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search));
                         div()
                             .id("title-search")
                             .occlude()
                             .w(px(420.))
-                            .mt(px(10.))
-                            .child(Styled::h(input, rems(2.75 * 0.9))),
-                    )
-            }))
+                            .flex_none()
+                            .child(Styled::h(input, rems(2.75 * 0.9)))
+                    }))
+                    // Equal side columns keep the search centered in the window.
+                    .child(div().flex_1()),
+            )
     }
 
     fn render_icon(&self, program: &InstalledProgram, size: f32) -> AnyElement {

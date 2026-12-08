@@ -12,7 +12,7 @@ use phoenix_app::format::{format_date, format_size, or_dash};
 use phoenix_app::model::{DateFilter, ProgramList, SizeFilter, SortOrder};
 use phoenix_core::inventory::InstalledProgram;
 
-use super::{Shell, centered_message};
+use super::{CONTENT_INSET, Shell, centered_message};
 use crate::theme::{self, color};
 
 const ROW_HEIGHT: f32 = 60.;
@@ -29,7 +29,7 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .px_8()
+            .px(CONTENT_INSET)
             .pt_5()
             .pb_8()
             .gap_6()

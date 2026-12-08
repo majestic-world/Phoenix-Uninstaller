@@ -59,6 +59,7 @@ pub fn apply(cx: &mut App) {
         c.title_bar = color(BACKGROUND);
         c.title_bar_border = color(BACKGROUND);
         c.danger = color(DANGER);
+        c.danger_foreground = color(0xffffff);
         c.selection = color(ACCENT_ACTIVE);
     });
 }
