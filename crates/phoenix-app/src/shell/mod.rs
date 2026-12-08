@@ -344,12 +344,15 @@ impl Shell {
                         .flex()
                         .justify_center()
                         .children(searchable.then(|| {
-                            div().w(px(420.)).child(
-                                Input::new(&self.search)
-                                    .large()
-                                    .cleanable(true)
-                                    .prefix(Icon::new(IconName::Search)),
-                            )
+                            let input = Input::new(&self.search)
+                                .large()
+                                .focus_bordered(false)
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search));
+                            div()
+                                .w(px(420.))
+                                .mt(px(10.))
+                                .child(Styled::h(input, rems(2.75 * 0.9)))
                         })),
                 )
                 .child(div().w(px(220.))),
