@@ -6,7 +6,7 @@
 
 **Bloqueado por:** Nenhum.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Toolchain fixado em 1.100.1 MSVC; lockfile versionado; `gpui-kit` fixado.

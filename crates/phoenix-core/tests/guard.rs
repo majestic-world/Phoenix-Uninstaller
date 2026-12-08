@@ -266,3 +266,26 @@ fn an_orphan_sharing_only_the_key_name_with_an_installed_program_is_not_protecte
         Ok(())
     );
 }
+
+#[test]
+fn entry_names_compare_like_the_inventory_does() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\Orbita\u.exe");
+    t.entry("UninstallA", "Órbita")
+        .string("DisplayName", "Órbita")
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    t.entry("UninstallB", "órbita")
+        .string("DisplayName", "órbita")
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let guard = guard(&t);
+
+    assert_eq!(
+        load_programs(&t.env).len(),
+        1,
+        "the inventory lists the twin once"
+    );
+    assert_eq!(
+        guard.check_key(&t.registry.location(r"UninstallB\órbita")),
+        Err(Refusal::OtherProgram)
+    );
+}

@@ -6,7 +6,7 @@
 
 **Bloqueado por:** 02.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Modelo de estado puro com busca, faixas de tamanho/data (desconhecidos só em "Qualquer"), ordenação (padrão Tamanho desc., desconhecidos no fim), seleção persistente.

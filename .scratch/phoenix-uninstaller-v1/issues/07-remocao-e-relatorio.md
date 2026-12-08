@@ -6,7 +6,7 @@
 
 **Bloqueado por:** 06.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Re-validação de existência e guard por item.

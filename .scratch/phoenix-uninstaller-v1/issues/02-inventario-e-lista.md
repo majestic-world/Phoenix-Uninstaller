@@ -6,7 +6,7 @@
 
 **Bloqueado por:** 01.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Core lê as raízes Uninstall do Ambiente e devolve Programas instalados com id estável, nome, editor, versão, pasta, data, tamanho (origem), ícone, comando resolvido e chave.

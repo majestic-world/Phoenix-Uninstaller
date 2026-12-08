@@ -6,7 +6,7 @@
 
 **Bloqueado por:** 03.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Cálculo recursivo de tamanho ignora reparse points (teste com junction).

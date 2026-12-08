@@ -15,17 +15,17 @@
 
 | Ticket | Status | Commit | Evidência |
 |---|---|---|---|
-| 01 | implemented | (ver commit) | build, clippy, fmt, janela capturada |
-| 02 | implemented | (ver commit) | testes inventory + format, janela capturada |
-| 03 | implemented | (ver commit) | testes program_list, janela capturada |
-| 04 | implemented | (ver commit) | testes size_and_icon, janela capturada |
-| 05 | implemented | (ver commit) | testes uninstall + flow, fluxo na janela |
-| 06 | implemented | (ver commit) | testes guard + leftovers + flow, revisão na janela |
-| 07 | implemented | (ver commit) | testes removal + flow, fluxo completo na janela |
+| 01 | done | `299b119` | build, clippy, fmt, janela capturada |
+| 02 | done | `6ff6104` | testes inventory + format, janela capturada |
+| 03 | done | `e90e49c` | testes program_list, janela capturada |
+| 04 | done | `42f22dd` | testes size_and_icon, janela capturada |
+| 05 | done | `b0ebd9d` | testes uninstall + flow, fluxo na janela |
+| 06 | done | `acaf540` | testes guard + leftovers + flow, revisão na janela |
+| 07 | done | `d1c6af4` | testes removal + flow, fluxo completo na janela |
 
 ## Próximo passo
 
-Validação integrada e revisão final (code-review desde base_sha).
+Nenhum: todos os tickets concluídos. Pendências manuais: aceitar o UAC no build release e o fim a fim no Windows Sandbox com instaladores MSI/NSIS/Inno reais.
 
 ## Decisões durante a execução
 
@@ -87,3 +87,19 @@ Rejeitados com justificativa:
 Aceitos e corrigidos:
 - Palavras com `-` (ex.: pasta "-Beta Suite") deixam de encerrar o caminho: só palavras com `/` são opções; um `-opção` terminado em `.exe` torna o comando ambíguo (recusa conservadora).
 - Entrada homônima entre raízes só é protegida quando chave e `DisplayName` coincidem com um programa instalado, para não esconder o órfão de outro programa.
+
+### Quinta rodada
+
+- Comparação de nomes do guard alinhada à do inventário (minúsculas Unicode). Depois disso, nenhum achado novo além dos já rejeitados.
+
+## Validação integrada final
+
+- `cargo test --workspace`: core 87 testes (guard 12, inventory 17, leftovers 15, removal 12, size_and_icon 5, uninstall 8 + fixtures), app 30 (flow 15, format 3, program_list 12) — todos verdes.
+- `cargo clippy --workspace --all-targets` sem avisos; `cargo fmt --all --check` limpo.
+- `cargo build --release -p phoenix-app` (thin LTO) conclui; build release completo do zero levou 1m53s, incrementais ~30–45 s.
+- Janela debug: lista real (104 programas, mesma contagem de uma consulta PowerShell), ordenação por Nome; fluxo completo com demos em HKCU verificado antes das rodadas de revisão.
+- A chave `HKCU\Software\PhoenixUninstallerTests` não sobra após os testes.
+
+## Commits
+
+`4f97c4d` tickets · `299b119` 01 · `6ff6104` 02 · `e90e49c` 03 · `42f22dd` 04 · `b0ebd9d` 05 · `acaf540` 06 · `d1c6af4` 07 · `780e49f` revisão 1 · `b0d6ef0` revisão 2 · `0f86f92` revisão 3 · `76f836a` revisão 4 · (este) revisão 5 e encerramento.

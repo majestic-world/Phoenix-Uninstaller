@@ -105,7 +105,8 @@ impl Guard {
     pub fn check_key(&self, key: &RegistryLocation) -> Result<(), Refusal> {
         // The uninstall entry of a program that is installed (again), or a parent
         // of it. The inventory lists a program registered in both views once, so
-        // an entry in another root with the same key and display name counts too.
+        // an entry in another root with the same key and display name counts too,
+        // compared the way the inventory deduplicates (Unicode lowercase).
         let is_uninstall_entry = |location: &RegistryLocation| {
             self.uninstall_roots
                 .iter()
@@ -118,8 +119,9 @@ impl Guard {
                 || key.is_within(entry)
                 || (is_uninstall_entry(entry)
                     && is_uninstall_entry(key)
-                    && entry.name().eq_ignore_ascii_case(key.name())
-                    && key_display_name().is_some_and(|display| display.eq_ignore_ascii_case(name)))
+                    && entry.name().to_lowercase() == key.name().to_lowercase()
+                    && key_display_name()
+                        .is_some_and(|display| display.to_lowercase() == name.to_lowercase()))
         }) {
             return Err(Refusal::OtherProgram);
         }

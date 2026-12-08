@@ -6,7 +6,7 @@
 
 **Bloqueado por:** 03.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Fotografia do programa gravada antes de executar.

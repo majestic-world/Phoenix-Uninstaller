@@ -6,7 +6,7 @@
 
 **Bloqueado por:** 05.
 
-**Status:** implemented
+**Status:** done
 
 ## Critérios de aceite
 - [x] Guard recusa caminhos/chaves protegidos e relações com a pasta de outro programa; comparação normalizada.
