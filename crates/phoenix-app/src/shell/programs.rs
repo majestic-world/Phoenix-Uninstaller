@@ -5,6 +5,7 @@ use std::ops::Range;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::*;
 use phoenix_app::format::{format_date, format_size, or_dash};
@@ -15,9 +16,14 @@ use super::{Shell, centered_message};
 use crate::theme::{self, color};
 
 const ROW_HEIGHT: f32 = 60.;
+const LIST_GUTTER: Pixels = px(4.);
 
 impl Shell {
-    pub(super) fn render_programs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_programs(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex_1()
             .min_h_0()
@@ -49,7 +55,7 @@ impl Shell {
                     .p_4()
                     .rounded(px(12.))
                     .bg(color(theme::SURFACE))
-                    .child(div().flex_1().min_w_0().child(self.render_list(cx)))
+                    .child(div().flex_1().min_w_0().child(self.render_list(window, cx)))
                     .child(self.render_side_panel(cx)),
             )
     }
@@ -89,9 +95,9 @@ impl Shell {
             ))
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.loading {
-            return centered_message("Carregando programas…");
+            return render_loading_rows(window.viewport_size().height).into_any_element();
         }
         if let Some(error) = &self.error {
             return centered_message(format!(
@@ -101,17 +107,37 @@ impl Shell {
         if self.list.visible_len() == 0 {
             return centered_message("Nenhum programa corresponde à busca e aos filtros.");
         }
-        uniform_list(
-            "programs",
-            self.list.visible_len(),
-            cx.processor(|this, range: Range<usize>, _window, cx| {
-                range
-                    .map(|index| this.render_row(this.list.visible_at(index), cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .size_full()
-        .into_any_element()
+        div()
+            .relative()
+            .size_full()
+            .pr(Scrollbar::width() + LIST_GUTTER)
+            .child(
+                uniform_list(
+                    "programs",
+                    self.list.visible_len(),
+                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                        range
+                            .map(|index| this.render_row(this.list.visible_at(index), cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.program_scroll)
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(Scrollbar::width())
+                    .child(
+                        Scrollbar::vertical(&self.program_scroll)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_row(&self, program: &InstalledProgram, cx: &mut Context<Self>) -> Div {
@@ -140,16 +166,9 @@ impl Shell {
                 this.request_uninstall(vec![program.clone()], cx);
             })
         };
-        div().h(px(ROW_HEIGHT)).w_full().pb(px(6.)).child(
-            div()
+        row_slot().child(
+            row_body()
                 .id(SharedString::from(format!("row-{id}")))
-                .size_full()
-                .flex()
-                .items_center()
-                .gap_5()
-                .px_5()
-                .rounded(px(8.))
-                .bg(color(theme::ROW))
                 .hover(|style| style.bg(color(theme::ROW_HOVER)))
                 .on_click(toggle)
                 .child(
@@ -213,9 +232,15 @@ impl Shell {
                     .font_weight(FontWeight::BOLD)
                     .text_color(color(theme::ACCENT))
                     .text_center()
-                    .child(self.list.count_label()),
+                    .child(if self.loading {
+                        "Carregando programas…".to_owned()
+                    } else if self.error.is_some() {
+                        "Programas indisponíveis".to_owned()
+                    } else {
+                        self.list.count_label()
+                    }),
             )
-            .child(self.render_recent())
+            .children((!self.loading && self.error.is_none()).then(|| self.render_recent()))
             .child(div().flex_1())
             .child(
                 Button::new("uninstall")
@@ -224,7 +249,7 @@ impl Shell {
                     .rounded_full()
                     .w(px(220.))
                     .label(self.list.uninstall_label())
-                    .disabled(!self.list.can_uninstall())
+                    .disabled(self.loading || self.error.is_some() || !self.list.can_uninstall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         let selected = this.list.selected().cloned().collect();
                         this.request_uninstall(selected, cx);
@@ -291,6 +316,9 @@ fn filter_menu<T: Copy + PartialEq + 'static>(
                         .on_click(move |_, _, cx| {
                             entity.update(cx, |shell, cx| {
                                 apply(&mut shell.list, option);
+                                shell
+                                    .program_scroll
+                                    .scroll_to_item_strict(0, ScrollStrategy::Top);
                                 cx.notify();
                             });
                         }),
@@ -299,11 +327,66 @@ fn filter_menu<T: Copy + PartialEq + 'static>(
         })
 }
 
-fn value_cell(text: String) -> Div {
+fn row_slot() -> Div {
+    div().h(px(ROW_HEIGHT)).w_full().flex_none().pb(px(6.))
+}
+
+fn row_body() -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .gap_5()
+        .px_5()
+        .rounded(px(8.))
+        .bg(color(theme::ROW))
+}
+
+fn render_loading_rows(window_height: Pixels) -> Div {
+    // The window height is an upper bound; clip the placeholders to the list.
+    let rows = (f32::from(window_height) / ROW_HEIGHT).ceil() as usize;
+    let name_widths = [160., 118., 204., 144.];
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .pr(Scrollbar::width() + LIST_GUTTER)
+        .children((0..rows).map(|index| {
+            row_slot().child(
+                row_body()
+                    .child(placeholder(16., 16.))
+                    .child(placeholder(28., 28.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(placeholder(name_widths[index % name_widths.len()], 12.)),
+                    )
+                    .child(value_cell(placeholder(52., 10.)))
+                    .child(value_cell(placeholder(76., 10.)))
+                    .child(placeholder(24., 16.)),
+            )
+        }))
+}
+
+fn placeholder(width: f32, height: f32) -> Div {
+    div()
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .rounded(px(4.))
+        .bg(color(theme::BORDER))
+}
+
+fn value_cell(content: impl IntoElement) -> Div {
     div()
         .w(px(110.))
+        .flex_none()
         .flex()
+        .items_center()
         .justify_end()
         .text_color(color(theme::MUTED))
-        .child(text)
+        .child(content)
 }

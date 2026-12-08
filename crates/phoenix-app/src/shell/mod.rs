@@ -42,6 +42,7 @@ const RING_ARC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 pub struct Shell {
     env: Option<Arc<Environment>>,
     list: ProgramList,
+    program_scroll: UniformListScrollHandle,
     flow: Flow,
     loading: bool,
     error: Option<SharedString>,
@@ -49,8 +50,8 @@ pub struct Shell {
     icons: HashMap<IconSource, Option<Arc<RenderImage>>>,
     /// "Já terminei" for the uninstaller currently running.
     finish: FinishSignal,
-    /// Icon and size loading for the current inventory; dropping it cancels the work.
-    background: Option<Task<()>>,
+    /// Inventory loading for the current refresh; dropping it cancels the task.
+    inventory_load: Option<Task<()>>,
     /// Collapsed nodes of the leftover tree: a program group alone, or one of its sections.
     collapsed: HashSet<(usize, Option<LeftoverKind>)>,
     /// Whether the report lists every removed item.
@@ -70,19 +71,22 @@ impl Shell {
             if matches!(event, InputEvent::Change) {
                 let text = state.read(cx).value();
                 this.list.set_search(&text);
+                this.program_scroll
+                    .scroll_to_item_strict(0, ScrollStrategy::Top);
                 cx.notify();
             }
         });
         let mut shell = Self {
             env: None,
             list: ProgramList::new(Vec::new(), Date::today()),
+            program_scroll: UniformListScrollHandle::new(),
             flow: Flow::new(),
             loading: true,
             error: None,
             search,
             icons: HashMap::new(),
             finish: FinishSignal::new(),
-            background: None,
+            inventory_load: None,
             collapsed: HashSet::new(),
             show_details: false,
             spin_epoch: Instant::now(),
@@ -95,8 +99,10 @@ impl Shell {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
+        self.program_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
         let env = self.env.clone();
-        cx.spawn(async move |this, cx| {
+        self.inventory_load = Some(cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
@@ -104,74 +110,64 @@ impl Shell {
                         Some(env) => env,
                         None => Arc::new(Environment::system().map_err(|error| error.message())?),
                     };
-                    let programs = load_programs(&env);
+                    let mut programs = load_programs(&env);
+                    // Resolve sizes before publishing so the default size order is stable.
+                    for program in &mut programs {
+                        if let Some(size) = compute_size(program, &env) {
+                            program.size = Some(size);
+                        }
+                    }
                     Ok::<_, String>((env, programs))
                 })
                 .await;
-            this.update(cx, |this, cx| {
-                this.loading = false;
-                match loaded {
-                    Ok((env, programs)) => {
-                        this.env = Some(env);
-                        this.list.set_programs(programs, Date::today());
-                        this.error = None;
-                        this.load_details(cx);
-                    }
-                    Err(error) => this.error = Some(error.into()),
+            let (env, programs) = match loaded {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.loading = false;
+                        this.error = Some(error.into());
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
                 }
+            };
+            let Ok(sources) = this.update(cx, |this, _| {
+                programs
+                    .iter()
+                    .filter_map(|program| program.icon.as_ref())
+                    .filter(|source| !this.icons.contains_key(*source))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            let icons = if sources.is_empty() {
+                Vec::new()
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        sources
+                            .into_iter()
+                            .map(|source| {
+                                let image = load_icon(&source, ICON_PIXELS).and_then(render_image);
+                                (source, image)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+            };
+            this.update(cx, |this, cx| {
+                this.env = Some(env);
+                this.icons.extend(icons);
+                this.list.set_programs(programs, Date::today());
+                this.error = None;
+                this.loading = false;
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
-    }
-
-    /// Loads icons, then replaces estimated sizes with computed ones, one program at a time.
-    fn load_details(&mut self, cx: &mut Context<Self>) {
-        let Some(env) = self.env.clone() else { return };
-        let programs = self.list.programs().to_vec();
-        let sources: HashSet<IconSource> = programs
-            .iter()
-            .filter_map(|program| program.icon.clone())
-            .filter(|source| !self.icons.contains_key(source))
-            .collect();
-        self.background = Some(cx.spawn(async move |this, cx| {
-            let icons = cx
-                .background_executor()
-                .spawn(async move {
-                    sources
-                        .into_iter()
-                        .map(|source| {
-                            let image = load_icon(&source, ICON_PIXELS).and_then(render_image);
-                            (source, image)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
-            let updated = this.update(cx, |this, cx| {
-                this.icons.extend(icons);
-                cx.notify();
-            });
-            if updated.is_err() {
-                return;
-            }
-            for program in programs {
-                let env = env.clone();
-                let size = cx
-                    .background_executor()
-                    .spawn(
-                        async move { compute_size(&program, &env).map(|size| (program.id, size)) },
-                    )
-                    .await;
-                let Some((id, size)) = size else { continue };
-                let updated = this.update(cx, |this, cx| {
-                    this.list.set_size(&id, size);
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    return;
-                }
-            }
         }));
     }
 
@@ -446,7 +442,7 @@ impl Render for Shell {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.render_programs(cx))
+                    .child(self.render_programs(window, cx))
                     .children(dialog.map(modal)),
             )
     }

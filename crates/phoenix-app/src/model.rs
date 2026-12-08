@@ -163,18 +163,6 @@ impl ProgramList {
         self.resort();
     }
 
-    /// Replaces a program's size, keeping it where it is in the inventory.
-    pub fn set_size(&mut self, id: &ProgramId, size: Size) {
-        if let Some(program) = self.programs.iter_mut().find(|p| &p.id == id) {
-            program.size = Some(size);
-            self.resort();
-        }
-    }
-
-    pub fn programs(&self) -> &[InstalledProgram] {
-        &self.programs
-    }
-
     pub fn search(&self) -> &str {
         &self.search
     }
