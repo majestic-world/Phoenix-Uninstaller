@@ -235,3 +235,163 @@ fn statuses_have_pt_br_labels() {
     );
     assert_eq!(ItemStatus::Ignored.label(), "Ignorado");
 }
+
+mod review {
+    use super::*;
+    use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
+    use std::path::PathBuf;
+
+    fn leftover(program: &str, kind: LeftoverKind, path: &str) -> Leftover {
+        Leftover {
+            program: ProgramId::new(program),
+            kind,
+            location: Location::Path(PathBuf::from(path)),
+            confidence: Confidence::High,
+            reason: Reason::NameMatches,
+            size: Some(10),
+        }
+    }
+
+    fn finished_queue() -> Flow {
+        let mut flow = queue(&["A", "B", "C", "D"]);
+        run_next(
+            &mut flow,
+            UninstallOutcome::Removed {
+                reboot_required: false,
+            },
+        );
+        run_next(&mut flow, UninstallOutcome::Failed { reason: "x".into() });
+        run_next(&mut flow, UninstallOutcome::UninstallerMissing);
+        run_next(
+            &mut flow,
+            UninstallOutcome::Removed {
+                reboot_required: false,
+            },
+        );
+        flow.scan_orphan(2);
+        flow
+    }
+
+    fn review(flow: &Flow) -> &phoenix_app::flow::Review {
+        match flow.screen() {
+            Screen::Review(review) => review,
+            other => panic!("not on the review screen: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scans_removed_programs_and_chosen_orphans_once_the_queue_is_settled() {
+        let mut flow = queue(&["A", "B"]);
+        run_next(
+            &mut flow,
+            UninstallOutcome::Removed {
+                reboot_required: false,
+            },
+        );
+        assert!(
+            flow.begin_scan().is_none(),
+            "scanned before the queue finished"
+        );
+
+        let mut flow = finished_queue();
+        let targets = flow.begin_scan().expect("programs to scan");
+
+        assert_eq!(
+            targets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["A", "C", "D"]
+        );
+        assert!(review(&flow).scanning());
+        assert!(flow.begin_scan().is_none(), "scanned twice");
+    }
+
+    #[test]
+    fn nothing_to_scan_keeps_the_queue_until_the_user_finishes() {
+        let mut flow = queue(&["A"]);
+        run_next(&mut flow, UninstallOutcome::Failed { reason: "x".into() });
+
+        assert!(flow.begin_scan().is_none());
+        assert!(matches!(flow.screen(), Screen::Queue(_)));
+    }
+
+    #[test]
+    fn leftovers_are_grouped_by_program_and_kind_and_start_unselected() {
+        let mut flow = finished_queue();
+        flow.begin_scan();
+
+        flow.scan_finished(vec![
+            leftover("D", LeftoverKind::Folder, r"C:\d"),
+            leftover("A", LeftoverKind::RegistryKey, r"C:\a-key"),
+            leftover("A", LeftoverKind::Folder, r"C:\a1"),
+            leftover("A", LeftoverKind::Folder, r"C:\a2"),
+        ]);
+
+        let review = review(&flow);
+        assert!(!review.scanning());
+        let groups: Vec<(String, Vec<(LeftoverKind, usize)>)> = review
+            .groups()
+            .into_iter()
+            .map(|group| {
+                (
+                    group.program,
+                    group
+                        .sections
+                        .iter()
+                        .map(|(kind, items)| (*kind, items.len()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    "A".to_owned(),
+                    vec![(LeftoverKind::Folder, 2), (LeftoverKind::RegistryKey, 1)]
+                ),
+                ("D".to_owned(), vec![(LeftoverKind::Folder, 1)]),
+            ]
+        );
+        assert_eq!(review.selected_count(), 0);
+        assert!(!review.can_remove());
+        assert_eq!(review.remove_label(), "Remover selecionados");
+    }
+
+    #[test]
+    fn the_user_selects_items_one_by_one_or_all_at_once() {
+        let mut flow = finished_queue();
+        flow.begin_scan();
+        flow.scan_finished(vec![
+            leftover("A", LeftoverKind::Folder, r"C:\a1"),
+            leftover("A", LeftoverKind::Folder, r"C:\a2"),
+            leftover("D", LeftoverKind::Shortcut, r"C:\d.lnk"),
+        ]);
+
+        let review = flow.review_mut().unwrap();
+        review.toggle(1);
+        assert!(review.is_selected(1));
+        assert_eq!(review.remove_label(), "Remover selecionados (1)");
+        review.toggle(1);
+        assert_eq!(review.selected_count(), 0);
+
+        review.select_all();
+        assert_eq!(review.selected_count(), 3);
+        assert!(review.can_remove());
+        review.select_all();
+        assert_eq!(
+            review.selected_count(),
+            0,
+            "a second click clears the selection"
+        );
+    }
+
+    #[test]
+    fn an_empty_scan_can_be_finished() {
+        let mut flow = finished_queue();
+        flow.begin_scan();
+        flow.scan_finished(Vec::new());
+
+        assert!(review(&flow).is_empty());
+        flow.finish();
+        assert!(matches!(flow.screen(), Screen::Programs));
+    }
+}

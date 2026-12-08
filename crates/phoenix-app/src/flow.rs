@@ -1,7 +1,10 @@
 //! The uninstall flow as a state machine independent of GPUI:
 //! Programs → confirmation → queue → (leftovers) → Programs.
 
+use std::collections::HashSet;
+
 use phoenix_core::inventory::InstalledProgram;
+use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
 use phoenix_core::uninstall::{ProgramSnapshot, UninstallOutcome};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +60,10 @@ impl ItemStatus {
     fn is_settled(&self) -> bool {
         !matches!(self, Self::Waiting | Self::Running) && !self.awaits_decision()
     }
+
+    fn is_scanned(&self) -> bool {
+        matches!(self, Self::Removed { .. } | Self::OrphanToScan)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,11 +74,105 @@ pub struct QueueItem {
     pub status: ItemStatus,
 }
 
+/// Leftovers of one program, split by kind; items are indices into the review.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeftoverGroup {
+    pub program: String,
+    pub sections: Vec<(LeftoverKind, Vec<usize>)>,
+}
+
+/// Leftovers found after the queue. Nothing starts selected.
+#[derive(Debug)]
+pub struct Review {
+    /// The queue as it ended, in order.
+    pub results: Vec<QueueItem>,
+    scanning: bool,
+    leftovers: Vec<Leftover>,
+    selected: HashSet<usize>,
+}
+
+impl Review {
+    pub fn scanning(&self) -> bool {
+        self.scanning
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leftovers.is_empty()
+    }
+
+    pub fn leftover(&self, index: usize) -> &Leftover {
+        &self.leftovers[index]
+    }
+
+    /// Groups in queue order, sections in kind order.
+    pub fn groups(&self) -> Vec<LeftoverGroup> {
+        self.results
+            .iter()
+            .filter_map(|item| {
+                let mut sections: Vec<(LeftoverKind, Vec<usize>)> = Vec::new();
+                for (index, leftover) in self.leftovers.iter().enumerate() {
+                    if leftover.program != item.program.id {
+                        continue;
+                    }
+                    match sections.iter_mut().find(|(kind, _)| *kind == leftover.kind) {
+                        Some((_, items)) => items.push(index),
+                        None => sections.push((leftover.kind, vec![index])),
+                    }
+                }
+                sections.sort_by_key(|(kind, _)| *kind);
+                (!sections.is_empty()).then(|| LeftoverGroup {
+                    program: item.program.name.clone(),
+                    sections,
+                })
+            })
+            .collect()
+    }
+
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    pub fn toggle(&mut self, index: usize) {
+        if index < self.leftovers.len() && !self.selected.remove(&index) {
+            self.selected.insert(index);
+        }
+    }
+
+    pub fn all_selected(&self) -> bool {
+        !self.leftovers.is_empty() && self.selected.len() == self.leftovers.len()
+    }
+
+    /// "Selecionar tudo"; when everything is already selected it clears the selection.
+    pub fn select_all(&mut self) {
+        if self.all_selected() {
+            self.selected.clear();
+        } else {
+            self.selected = (0..self.leftovers.len()).collect();
+        }
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn can_remove(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    pub fn remove_label(&self) -> String {
+        match self.selected.len() {
+            0 => "Remover selecionados".to_owned(),
+            count => format!("Remover selecionados ({count})"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Screen {
     Programs,
     ConfirmUninstall(Vec<InstalledProgram>),
     Queue(Vec<QueueItem>),
+    Review(Review),
 }
 
 #[derive(Debug)]
@@ -189,9 +290,56 @@ impl Flow {
         matches!(&self.screen, Screen::Queue(items) if items.iter().all(|item| item.status.is_settled()))
     }
 
+    /// Once the queue is settled, moves to the review and returns the programs
+    /// to scan: removed ones and orphans the user chose. `None` when there is
+    /// nothing to scan or the scan already started.
+    pub fn begin_scan(&mut self) -> Option<Vec<ProgramSnapshot>> {
+        if !self.queue_complete() {
+            return None;
+        }
+        let Screen::Queue(items) = &mut self.screen else {
+            return None;
+        };
+        let targets: Vec<ProgramSnapshot> = items
+            .iter()
+            .filter(|item| item.status.is_scanned())
+            .filter_map(|item| item.snapshot.clone())
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+        let results = std::mem::take(items);
+        self.screen = Screen::Review(Review {
+            results,
+            scanning: true,
+            leftovers: Vec::new(),
+            selected: HashSet::new(),
+        });
+        Some(targets)
+    }
+
+    pub fn scan_finished(&mut self, leftovers: Vec<Leftover>) {
+        if let Some(review) = self.review_mut() {
+            review.leftovers = leftovers;
+            review.scanning = false;
+        }
+    }
+
+    pub fn review_mut(&mut self) -> Option<&mut Review> {
+        match &mut self.screen {
+            Screen::Review(review) => Some(review),
+            _ => None,
+        }
+    }
+
     /// Back to the programs screen once the flow is over.
     pub fn finish(&mut self) {
-        if self.queue_complete() {
+        let over = match &self.screen {
+            Screen::Queue(_) => self.queue_complete(),
+            Screen::Review(review) => !review.scanning,
+            _ => false,
+        };
+        if over {
             self.screen = Screen::Programs;
         }
     }
@@ -201,5 +349,42 @@ impl Flow {
             Screen::Queue(items) => items.get_mut(index),
             _ => None,
         }
+    }
+}
+
+pub fn kind_label(kind: LeftoverKind) -> &'static str {
+    match kind {
+        LeftoverKind::Folder => "Pastas",
+        LeftoverKind::File => "Arquivos",
+        LeftoverKind::RegistryKey => "Registro",
+        LeftoverKind::Shortcut => "Atalhos",
+    }
+}
+
+pub fn confidence_label(confidence: Confidence) -> &'static str {
+    match confidence {
+        Confidence::High => "Alta",
+        Confidence::Medium => "Média",
+        Confidence::Low => "Baixa",
+    }
+}
+
+pub fn reason_label(reason: Reason) -> &'static str {
+    match reason {
+        Reason::InstallFolder => "Pasta de instalação",
+        Reason::RelatedFolder => "Pasta do desinstalador ou do ícone",
+        Reason::NameMatches => "Nome igual ao do programa",
+        Reason::NameSimilar => "Nome parecido com o do programa",
+        Reason::ExplicitReference => "Aponta para a pasta do programa",
+        Reason::ShortcutTarget => "Atalho para o programa",
+        Reason::BrokenShortcut => "Atalho quebrado com o nome do programa",
+        Reason::UninstallEntry => "Entrada de desinstalação órfã",
+    }
+}
+
+pub fn location_label(location: &Location) -> String {
+    match location {
+        Location::Path(path) => path.display().to_string(),
+        Location::Registry(key) => key.to_string(),
     }
 }

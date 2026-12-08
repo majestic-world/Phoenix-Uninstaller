@@ -4,8 +4,13 @@
 pub mod date;
 pub mod elevation;
 pub mod env;
-mod icon;
+pub mod guard;
 pub mod inventory;
+pub mod leftovers;
+pub mod uninstall;
+
+mod com;
+mod icon;
+mod matching;
 mod paths;
 mod registry;
-pub mod uninstall;

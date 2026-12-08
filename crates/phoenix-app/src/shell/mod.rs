@@ -2,6 +2,7 @@
 
 mod programs;
 mod queue;
+mod review;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use phoenix_core::env::Environment;
 use phoenix_core::inventory::{
     IconImage, IconSource, InstalledProgram, compute_size, is_registered, load_icon, load_programs,
 };
+use phoenix_core::leftovers::scan_leftovers;
 use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, uninstall};
 
 use crate::theme::{self, color};
@@ -186,6 +188,35 @@ impl Shell {
             this.update(cx, |this, cx| {
                 this.flow.record(index, snapshot, outcome);
                 this.run_next(cx);
+                this.scan_if_ready(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the leftover scan as soon as the queue is settled.
+    fn scan_if_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(env) = self.env.clone() else { return };
+        let Some(targets) = self.flow.begin_scan() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let leftovers = cx
+                .background_executor()
+                .spawn(async move {
+                    let installed = load_programs(&env);
+                    let mut seen = HashSet::new();
+                    targets
+                        .iter()
+                        .flat_map(|snapshot| scan_leftovers(snapshot, &installed, &env))
+                        .filter(|leftover| seen.insert(leftover.location.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.flow.scan_finished(leftovers);
                 cx.notify();
             })
             .ok();
@@ -201,17 +232,20 @@ impl Shell {
         if let Screen::Queue(items) = self.flow.screen() {
             let still_registered = is_registered(&items[index].program.registry_key);
             self.flow.recheck(index, still_registered);
+            self.scan_if_ready(cx);
             cx.notify();
         }
     }
 
     fn ignore(&mut self, index: usize, cx: &mut Context<Self>) {
         self.flow.ignore(index);
+        self.scan_if_ready(cx);
         cx.notify();
     }
 
     fn scan_orphan(&mut self, index: usize, cx: &mut Context<Self>) {
         self.flow.scan_orphan(index);
+        self.scan_if_ready(cx);
         cx.notify();
     }
 
@@ -287,6 +321,7 @@ impl Render for Shell {
                 self.render_programs(cx).into_any_element()
             }
             Screen::Queue(_) => self.render_queue(cx).into_any_element(),
+            Screen::Review(review) => self.render_review(review, cx).into_any_element(),
         };
         let overlay = match self.flow.screen() {
             Screen::ConfirmUninstall(programs) => Some(self.render_confirm_uninstall(programs, cx)),

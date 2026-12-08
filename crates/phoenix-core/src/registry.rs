@@ -48,6 +48,14 @@ pub(crate) fn u32(key: &Key, name: &str) -> Option<u32> {
     key.get_u32(name).ok()
 }
 
+/// String data of every value, for explicit-reference checks.
+pub(crate) fn string_values(key: &Key) -> Vec<String> {
+    let Ok(values) = key.values() else {
+        return Vec::new();
+    };
+    values.filter_map(|(name, _)| string(key, &name)).collect()
+}
+
 pub(crate) fn last_write_date(key: &Key) -> Option<Date> {
     let mut time = FILETIME::default();
     // SAFETY: the handle is owned by `key`; only the last-write out-parameter is requested.

@@ -1,0 +1,133 @@
+//! What may never be offered or removed. Used by the scan and again, item by
+//! item, right before removal.
+
+use std::path::Path;
+
+use crate::env::{Environment, RegistryLocation};
+use crate::inventory::{InstalledProgram, dedicated_install_folder};
+use crate::paths;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    DriveRoot,
+    /// The Windows folder or anything inside it.
+    SystemFolder,
+    /// A known folder itself (Program Files, AppData, Documents, ...).
+    KnownFolder,
+    /// A folder that contains a known folder.
+    ContainsKnownFolder,
+    /// The install folder of another installed program, inside it or a parent of it.
+    OtherProgram,
+    ProtectedKey,
+}
+
+/// Registry paths (below the hive, lowercase) refused together with everything below them.
+const PROTECTED_TREES: [&str; 7] = [
+    "system",
+    r"software\microsoft",
+    r"software\wow6432node\microsoft",
+    r"software\classes",
+    r"software\wow6432node\classes",
+    r"software\policies",
+    r"software\wow6432node\policies",
+];
+
+/// Registry paths refused themselves; their subkeys may be vendor keys.
+const PROTECTED_KEYS: [&str; 3] = ["", "software", r"software\wow6432node"];
+
+/// First segments below a `Software` root that are never vendor keys.
+const PROTECTED_SOFTWARE_CHILDREN: [&str; 3] = ["microsoft", "classes", "policies"];
+
+pub struct Guard {
+    windows: String,
+    known_folders: Vec<String>,
+    other_programs: Vec<String>,
+    uninstall_roots: Vec<RegistryLocation>,
+    software_roots: Vec<RegistryLocation>,
+}
+
+impl Guard {
+    /// `installed` are the programs that stay installed; their install folders are protected.
+    pub fn new(env: &Environment, installed: &[InstalledProgram]) -> Self {
+        Self {
+            windows: paths::normalize(&env.folders.windows),
+            known_folders: env
+                .folders
+                .all()
+                .iter()
+                .map(|folder| paths::normalize(folder))
+                .collect(),
+            other_programs: installed
+                .iter()
+                .filter_map(|program| dedicated_install_folder(program, env))
+                .map(paths::normalize)
+                .collect(),
+            uninstall_roots: env.uninstall_roots.clone(),
+            software_roots: env.software_roots.clone(),
+        }
+    }
+
+    pub fn check_path(&self, path: &Path) -> Result<(), Refusal> {
+        let path = paths::normalize(path);
+        if paths::is_drive_root(&path) {
+            return Err(Refusal::DriveRoot);
+        }
+        if paths::is_within(&path, &self.windows) {
+            return Err(Refusal::SystemFolder);
+        }
+        if self.known_folders.contains(&path) {
+            return Err(Refusal::KnownFolder);
+        }
+        if self
+            .known_folders
+            .iter()
+            .any(|known| paths::is_within(known, &path))
+        {
+            return Err(Refusal::ContainsKnownFolder);
+        }
+        if self
+            .other_programs
+            .iter()
+            .any(|other| paths::is_within(&path, other) || paths::is_within(other, &path))
+        {
+            return Err(Refusal::OtherProgram);
+        }
+        Ok(())
+    }
+
+    pub fn check_key(&self, key: &RegistryLocation) -> Result<(), Refusal> {
+        // Entries below an uninstall root are uninstall entries, e.g. orphans.
+        if self
+            .uninstall_roots
+            .iter()
+            .any(|root| key.is_within(root) && key.path.len() > root.path.len())
+        {
+            return Ok(());
+        }
+        let path = key.path.to_lowercase();
+        let protected = PROTECTED_KEYS.contains(&path.as_str())
+            || PROTECTED_TREES
+                .iter()
+                .any(|tree| paths::is_within(&path, tree))
+            || self.uninstall_roots.iter().any(|root| root == key)
+            || self.software_roots.iter().any(|root| {
+                key.is_within(root) && {
+                    let rest = key
+                        .path
+                        .get(root.path.len()..)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let rest = rest.trim_start_matches('\\');
+                    let first = rest.split('\\').next().unwrap_or_default();
+                    rest.is_empty()
+                        || rest == "wow6432node"
+                        || PROTECTED_SOFTWARE_CHILDREN.contains(&first)
+                }
+            });
+        if protected {
+            Err(Refusal::ProtectedKey)
+        } else {
+            Ok(())
+        }
+    }
+}

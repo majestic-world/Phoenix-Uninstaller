@@ -20,12 +20,12 @@
 | 03 | implemented | (ver commit) | testes program_list, janela capturada |
 | 04 | implemented | (ver commit) | testes size_and_icon, janela capturada |
 | 05 | implemented | (ver commit) | testes uninstall + flow, fluxo na janela |
-| 06 | ready-for-agent | | |
+| 06 | implemented | (ver commit) | testes guard + leftovers + flow, revisão na janela |
 | 07 | ready-for-agent | | |
 
 ## Próximo passo
 
-Ticket 06.
+Ticket 07.
 
 ## Decisões durante a execução
 

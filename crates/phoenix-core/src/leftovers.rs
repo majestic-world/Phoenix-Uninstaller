@@ -1,0 +1,548 @@
+//! Leftover scan: what an uninstalled program left behind. Nothing here removes
+//! anything; every result is filtered by the guard before it is returned.
+
+use std::path::{Path, PathBuf};
+
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+};
+use windows::Win32::UI::Shell::{IShellLinkW, SLGP_UNCPRIORITY, ShellLink};
+use windows::core::{HSTRING, Interface};
+
+use crate::com::Apartment;
+use crate::env::{Environment, RegistryLocation};
+use crate::guard::Guard;
+use crate::inventory::{InstalledProgram, ProgramId};
+use crate::matching::{NameMatch, ProductNames, is_publisher_name, match_name, normalize_item};
+use crate::uninstall::ProgramSnapshot;
+use crate::{paths, registry};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LeftoverKind {
+    Folder,
+    File,
+    RegistryKey,
+    Shortcut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Location {
+    Path(PathBuf),
+    Registry(RegistryLocation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// Why an item was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reason {
+    /// The program's own install folder is still there.
+    InstallFolder,
+    /// Folder of the uninstaller or icon, outside the install folder, named
+    /// after the program or by a GUID.
+    RelatedFolder,
+    NameMatches,
+    NameSimilar,
+    /// A registry value points into the install folder.
+    ExplicitReference,
+    /// A shortcut points into the program's folders.
+    ShortcutTarget,
+    /// A shortcut named after the program whose target no longer exists.
+    BrokenShortcut,
+    /// The program's uninstall entry is still registered.
+    UninstallEntry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leftover {
+    pub program: ProgramId,
+    pub kind: LeftoverKind,
+    pub location: Location,
+    pub confidence: Confidence,
+    pub reason: Reason,
+    /// Bytes on disk for files and folders.
+    pub size: Option<u64>,
+}
+
+/// Deepest level below a scan root that is looked at (0 = direct children).
+const MAX_LEVEL: usize = 2;
+/// Folders deeper than this inside the Start Menu are not searched for shortcuts.
+const SHORTCUT_DEPTH: usize = 3;
+/// Registry keys skipped directly below a `Software` root.
+const SKIPPED_SOFTWARE_KEYS: [&str; 7] = [
+    "microsoft",
+    "windows",
+    "classes",
+    "clients",
+    "registeredapplications",
+    "wow6432node",
+    "policies",
+];
+
+/// Scans for leftovers of `snapshot`. `installed` is the current inventory;
+/// the snapshot's own entry, when still registered, is not treated as another program.
+pub fn scan_leftovers(
+    snapshot: &ProgramSnapshot,
+    installed: &[InstalledProgram],
+    env: &Environment,
+) -> Vec<Leftover> {
+    let _apartment = Apartment::enter();
+    let others: Vec<InstalledProgram> = installed
+        .iter()
+        .filter(|p| p.id != snapshot.id)
+        .cloned()
+        .collect();
+    let scan = Scan::new(snapshot, &others, env);
+    let mut found = Vec::new();
+    scan.install_folders(&mut found);
+    scan.folders(&mut found);
+    scan.registry(&mut found);
+    scan.shortcuts(&mut found);
+    scan.uninstall_entry(&mut found);
+    let guard = Guard::new(env, &others);
+    found.retain(|leftover| match &leftover.location {
+        Location::Path(path) => guard.check_path(path).is_ok(),
+        Location::Registry(key) => guard.check_key(key).is_ok(),
+    });
+    let mut found = outermost(found);
+    for leftover in &mut found {
+        if let Location::Path(path) = &leftover.location {
+            leftover.size = Some(if path.is_dir() {
+                paths::directory_size(path)
+            } else {
+                file_size(path)
+            });
+        }
+    }
+    found.sort_by(|a, b| {
+        (a.kind, std::cmp::Reverse(a.confidence))
+            .cmp(&(b.kind, std::cmp::Reverse(b.confidence)))
+            .then_with(|| location_text(&a.location).cmp(&location_text(&b.location)))
+    });
+    found
+}
+
+struct Scan<'a> {
+    snapshot: &'a ProgramSnapshot,
+    names: ProductNames,
+    env: &'a Environment,
+    /// Normalized display names of the other installed programs.
+    other_names: Vec<String>,
+    install: Option<String>,
+    /// Normalized install folder and related folders: shortcut targets inside them are leftovers.
+    program_folders: Vec<String>,
+    known_folders: Vec<String>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(
+        snapshot: &'a ProgramSnapshot,
+        others: &[InstalledProgram],
+        env: &'a Environment,
+    ) -> Self {
+        let names = ProductNames::new(&snapshot.name, snapshot.publisher.as_deref());
+        let other_names = others
+            .iter()
+            .map(|other| ProductNames::new(&other.name, None).product)
+            .filter(|other| !other.contains(names.product.as_str()))
+            .collect();
+        let install = snapshot.install_location.as_deref().map(paths::normalize);
+        let program_folders = install
+            .iter()
+            .cloned()
+            .chain(
+                snapshot
+                    .related_folders
+                    .iter()
+                    .map(|folder| paths::normalize(folder)),
+            )
+            .collect();
+        Self {
+            snapshot,
+            names,
+            env,
+            other_names,
+            install,
+            program_folders,
+            known_folders: env
+                .folders
+                .all()
+                .iter()
+                .map(|folder| paths::normalize(folder))
+                .collect(),
+        }
+    }
+
+    fn leftover(
+        &self,
+        kind: LeftoverKind,
+        location: Location,
+        confidence: Confidence,
+        reason: Reason,
+    ) -> Leftover {
+        Leftover {
+            program: self.snapshot.id.clone(),
+            kind,
+            location,
+            confidence,
+            reason,
+            size: None,
+        }
+    }
+
+    fn install_folders(&self, found: &mut Vec<Leftover>) {
+        if let Some(install) = self
+            .snapshot
+            .install_location
+            .as_ref()
+            .filter(|path| path.is_dir())
+        {
+            found.push(self.leftover(
+                LeftoverKind::Folder,
+                Location::Path(install.clone()),
+                Confidence::High,
+                Reason::InstallFolder,
+            ));
+        }
+        // The uninstaller or icon may live in a shared folder (a tools folder, a
+        // cache of many installers): offer it only when it is named after the
+        // program or is a per-product cache folder named by a GUID.
+        let owned = |folder: &&PathBuf| {
+            folder
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .is_some_and(|name| {
+                    crate::inventory::guid(&name).is_some()
+                        || match_name(&self.names, &name).is_some()
+                })
+        };
+        for folder in self
+            .snapshot
+            .related_folders
+            .iter()
+            .filter(|path| path.is_dir())
+            .filter(owned)
+        {
+            found.push(self.leftover(
+                LeftoverKind::Folder,
+                Location::Path(folder.clone()),
+                Confidence::Medium,
+                Reason::RelatedFolder,
+            ));
+        }
+    }
+
+    /// Scores an item name found `level` levels below a scan root whose direct
+    /// parent is named `parent`. `None` when the name does not match well enough.
+    fn score_name(&self, item: &str, parent: &str, level: usize) -> Option<(i32, Reason)> {
+        let matched = match_name(&self.names, item)?;
+        let (mut score, reason) = match matched {
+            NameMatch::Exact => (4, Reason::NameMatches),
+            NameMatch::Similar => (1, Reason::NameSimilar),
+        };
+        score += 1 - level as i32;
+        if level == 0 {
+            // Directly inside a known folder (AppData, Program Files, Software, ...).
+            score += 1;
+        } else if self
+            .names
+            .publisher
+            .as_deref()
+            .is_some_and(|publisher| normalize_item(parent) == publisher)
+        {
+            score += 2;
+        }
+        if is_publisher_name(&self.names, item) {
+            score -= 3;
+        }
+        let item = normalize_item(item);
+        if self
+            .other_names
+            .iter()
+            .any(|other| other.contains(item.as_str()))
+        {
+            score -= 3;
+        }
+        Some((score, reason))
+    }
+
+    fn folders(&self, found: &mut Vec<Leftover>) {
+        let f = &self.env.folders;
+        let roots = [
+            &f.program_files,
+            &f.program_files_x86,
+            &f.common_files,
+            &f.common_files_x86,
+            &f.program_data,
+            &f.roaming_app_data,
+            &f.local_app_data,
+            &f.local_low_app_data,
+            &f.user_programs,
+            &f.start_menu_programs,
+            &f.common_start_menu_programs,
+        ];
+        for root in roots {
+            self.walk_folder(root, 0, found);
+        }
+    }
+
+    fn walk_folder(&self, dir: &Path, level: usize, found: &mut Vec<Leftover>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let parent = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if paths::is_reparse_point(&metadata) {
+                continue;
+            }
+            let path = entry.path();
+            let normalized = paths::normalize(&path);
+            if self.known_folders.contains(&normalized)
+                || self
+                    .install
+                    .as_deref()
+                    .is_some_and(|install| paths::is_within(&normalized, install))
+            {
+                continue;
+            }
+            let is_dir = metadata.is_dir();
+            let name = if is_dir {
+                entry.file_name().to_string_lossy().into_owned()
+            } else {
+                // Shortcuts are judged by their target in `shortcuts`.
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                    || level > 1
+                {
+                    continue;
+                }
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            match self
+                .score_name(&name, &parent, level)
+                .and_then(|(score, reason)| Some((confidence(score)?, reason)))
+            {
+                Some((confidence, reason)) => {
+                    let kind = if is_dir {
+                        LeftoverKind::Folder
+                    } else {
+                        LeftoverKind::File
+                    };
+                    found.push(self.leftover(kind, Location::Path(path), confidence, reason));
+                }
+                None if is_dir && level < MAX_LEVEL => self.walk_folder(&path, level + 1, found),
+                None => {}
+            }
+        }
+    }
+
+    fn registry(&self, found: &mut Vec<Leftover>) {
+        for root in &self.env.software_roots {
+            self.walk_key(root, 0, found);
+        }
+    }
+
+    fn walk_key(&self, location: &RegistryLocation, level: usize, found: &mut Vec<Leftover>) {
+        let Some(key) = registry::open(location) else {
+            return;
+        };
+        for name in registry::subkey_names(&key) {
+            if level == 0 && SKIPPED_SOFTWARE_KEYS.contains(&name.to_lowercase().as_str()) {
+                continue;
+            }
+            let child = location.child(&name);
+            let explicit = self.install.is_some() && self.points_into_install(&child);
+            let named = self
+                .score_name(&name, location.name(), level)
+                .and_then(|(score, reason)| Some((confidence(score)?, reason)));
+            let offered = match (explicit, named) {
+                (true, _) => Some((Confidence::High, Reason::ExplicitReference)),
+                (false, named) => named,
+            };
+            match offered {
+                Some((confidence, reason)) => {
+                    found.push(self.leftover(
+                        LeftoverKind::RegistryKey,
+                        Location::Registry(child),
+                        confidence,
+                        reason,
+                    ));
+                }
+                None if level < MAX_LEVEL => self.walk_key(&child, level + 1, found),
+                None => {}
+            }
+        }
+    }
+
+    fn points_into_install(&self, location: &RegistryLocation) -> bool {
+        let (Some(install), Some(key)) = (self.install.as_deref(), registry::open(location)) else {
+            return false;
+        };
+        registry::string_values(&key).iter().any(|value| {
+            let value = value.trim().trim_matches('"');
+            paths::is_within(&paths::normalize(Path::new(value)), install)
+        })
+    }
+
+    fn shortcuts(&self, found: &mut Vec<Leftover>) {
+        let f = &self.env.folders;
+        for (dir, depth) in [
+            (&f.start_menu_programs, SHORTCUT_DEPTH),
+            (&f.common_start_menu_programs, SHORTCUT_DEPTH),
+            (&f.desktop, 0),
+            (&f.public_desktop, 0),
+        ] {
+            self.walk_shortcuts(dir, depth, found);
+        }
+    }
+
+    fn walk_shortcuts(&self, dir: &Path, depth: usize, found: &mut Vec<Leftover>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if paths::is_reparse_point(&metadata) {
+                continue;
+            }
+            let path = entry.path();
+            if metadata.is_dir() {
+                if depth > 0 {
+                    self.walk_shortcuts(&path, depth - 1, found);
+                }
+                continue;
+            }
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            {
+                continue;
+            }
+            let Some(target) = shortcut_target(&path) else {
+                continue;
+            };
+            let normalized = paths::normalize(&target);
+            let offered = if self
+                .program_folders
+                .iter()
+                .any(|folder| paths::is_within(&normalized, folder))
+            {
+                Some((Confidence::High, Reason::ShortcutTarget))
+            } else {
+                let stem = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (!target.exists() && match_name(&self.names, &stem).is_some())
+                    .then_some((Confidence::Medium, Reason::BrokenShortcut))
+            };
+            if let Some((confidence, reason)) = offered {
+                found.push(self.leftover(
+                    LeftoverKind::Shortcut,
+                    Location::Path(path),
+                    confidence,
+                    reason,
+                ));
+            }
+        }
+    }
+
+    fn uninstall_entry(&self, found: &mut Vec<Leftover>) {
+        if registry::exists(&self.snapshot.registry_key) {
+            found.push(self.leftover(
+                LeftoverKind::RegistryKey,
+                Location::Registry(self.snapshot.registry_key.clone()),
+                Confidence::High,
+                Reason::UninstallEntry,
+            ));
+        }
+    }
+}
+
+/// Score bands; below the minimum an item is not offered.
+fn confidence(score: i32) -> Option<Confidence> {
+    match score {
+        6.. => Some(Confidence::High),
+        4..=5 => Some(Confidence::Medium),
+        2..=3 => Some(Confidence::Low),
+        _ => None,
+    }
+}
+
+/// Drops items inside another offered item and keeps the strongest duplicate.
+fn outermost(mut found: Vec<Leftover>) -> Vec<Leftover> {
+    found.sort_by_key(|leftover| std::cmp::Reverse(leftover.confidence));
+    let mut kept: Vec<Leftover> = Vec::new();
+    for leftover in found {
+        let covered = kept
+            .iter()
+            .any(|outer| contains(&outer.location, &leftover.location));
+        if !covered {
+            kept.retain(|inner| !contains(&leftover.location, &inner.location));
+            kept.push(leftover);
+        }
+    }
+    kept
+}
+
+fn contains(outer: &Location, inner: &Location) -> bool {
+    match (outer, inner) {
+        (Location::Path(outer), Location::Path(inner)) => {
+            paths::is_within(&paths::normalize(inner), &paths::normalize(outer))
+        }
+        (Location::Registry(outer), Location::Registry(inner)) => inner.is_within(outer),
+        _ => false,
+    }
+}
+
+fn location_text(location: &Location) -> String {
+    match location {
+        Location::Path(path) => path.display().to_string().to_lowercase(),
+        Location::Registry(key) => key.to_string().to_lowercase(),
+    }
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+/// The path a `.lnk` points to. Requires a COM apartment on the calling thread.
+fn shortcut_target(link: &Path) -> Option<PathBuf> {
+    // SAFETY: COM objects are released when dropped; the buffer is local.
+    unsafe {
+        let shell_link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        shell_link
+            .cast::<IPersistFile>()
+            .ok()?
+            .Load(&HSTRING::from(link.as_os_str()), STGM_READ)
+            .ok()?;
+        let mut buffer = [0u16; 1024];
+        shell_link
+            .GetPath(&mut buffer, std::ptr::null_mut(), SLGP_UNCPRIORITY.0 as u32)
+            .ok()?;
+        let length = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        (length > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+    }
+}

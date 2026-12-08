@@ -14,6 +14,7 @@ test = false
 doc = false
 
 [dependencies]
+strsim = "0.11"
 windows-registry = "0.101"
 
 [dependencies.windows]
