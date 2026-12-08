@@ -30,6 +30,9 @@ use crate::theme::{self, color};
 /// Icons are extracted larger than drawn so they stay crisp on scaled displays.
 const ICON_PIXELS: u32 = 48;
 
+/// Taller than the library's default so the search box has room around it.
+const TITLE_BAR_HEIGHT: f32 = 64.;
+
 /// Diameter of the progress ring; `RING_ARC` is drawn for this size.
 const RING: f32 = 184.;
 /// One turn of the progress ring's arc.
@@ -326,7 +329,7 @@ impl Shell {
     /// The search box only shows on the programs screen, where it applies.
     fn render_title_bar(&self) -> impl IntoElement {
         let searchable = matches!(self.flow.screen(), Screen::Programs);
-        TitleBar::new().child(
+        TitleBar::new().h(px(TITLE_BAR_HEIGHT)).child(
             div()
                 .flex_1()
                 .flex()
@@ -347,9 +350,9 @@ impl Shell {
                         .children(searchable.then(|| {
                             div().w(px(420.)).child(
                                 Input::new(&self.search)
-                                    .small()
+                                    .large()
                                     .cleanable(true)
-                                    .prefix(Icon::new(IconName::Search).small()),
+                                    .prefix(Icon::new(IconName::Search)),
                             )
                         })),
                 )
