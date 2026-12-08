@@ -32,6 +32,7 @@ const ICON_PIXELS: u32 = 48;
 
 /// The search field has more vertical room than the native caption controls.
 const HEADER_HEIGHT: Pixels = px(64.);
+const CAPTION_HEIGHT: Pixels = px(44.);
 const CONTENT_INSET: Rems = rems(2.);
 
 /// Diameter of the progress ring; `RING_ARC` is drawn for this size.
@@ -328,7 +329,14 @@ impl Shell {
             .relative()
             .flex_none()
             .h(HEADER_HEIGHT)
-            .child(TitleBar::new())
+            .child(
+                TitleBar::new()
+                    .h(CAPTION_HEIGHT)
+                    .pl_0()
+                    .cursor_pointer()
+                    // Keep the arrow on the drag region, not the pointing hand.
+                    .child(div().size_full().cursor_default()),
+            )
             .child(
                 div()
                     .absolute()
@@ -349,6 +357,7 @@ impl Shell {
                     .children(matches!(self.flow.screen(), Screen::Programs).then(|| {
                         let input = Input::new(&self.search)
                             .large()
+                            .py(px(8.))
                             .focus_bordered(false)
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search));
