@@ -15,6 +15,7 @@ pub use crate::icon::{IconImage, load_icon};
 
 use crate::date::Date;
 use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
+use crate::icon::msi_product_icon;
 use crate::{paths, registry};
 
 /// Stable identifier of an installed program: its uninstall key and view.
@@ -238,9 +239,8 @@ fn read_entry(
                 path: program.clone(),
                 index: 0,
             }),
-            UninstallCommand::WindowsInstaller { .. }
-            | UninstallCommand::Missing { .. }
-            | UninstallCommand::Ambiguous { .. } => None,
+            UninstallCommand::WindowsInstaller { product_code } => msi_product_icon(product_code),
+            UninstallCommand::Missing { .. } | UninstallCommand::Ambiguous { .. } => None,
         });
     Some(InstalledProgram {
         id: ProgramId::of(&location),

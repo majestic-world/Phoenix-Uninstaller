@@ -68,29 +68,29 @@ fn no_computed_size_for_a_missing_or_shared_install_folder() {
 
 #[test]
 fn extracts_a_square_icon_from_an_executable() {
-    let notepad = std::env::var("SystemRoot")
-        .map(|root| format!(r"{root}\System32\notepad.exe"))
-        .unwrap();
+    let root = std::env::var_os("SystemRoot").unwrap();
 
-    let icon = load_icon(
-        &IconSource {
-            path: notepad.into(),
-            index: 0,
-        },
-        32,
-    )
-    .expect("notepad icon");
+    for name in ["notepad.exe", "msiexec.exe"] {
+        let icon = load_icon(
+            &IconSource {
+                path: Path::new(&root).join("System32").join(name),
+                index: 0,
+            },
+            32,
+        )
+        .unwrap_or_else(|| panic!("missing icon for {name}"));
 
-    assert_eq!((icon.width, icon.height), (32, 32));
-    assert_eq!(icon.bgra.len(), 32 * 32 * 4);
-    assert!(
-        icon.bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| pixel[3] > 0),
-        "icon is fully transparent"
-    );
+        assert_eq!((icon.width, icon.height), (32, 32), "{name}");
+        assert_eq!(icon.bgra.len(), 32 * 32 * 4, "{name}");
+        assert!(
+            icon.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0),
+            "{name}: icon is fully transparent"
+        );
+    }
 }
 
 #[test]

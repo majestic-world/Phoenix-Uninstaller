@@ -50,6 +50,7 @@ pub struct Shell {
     error: Option<SharedString>,
     search: Entity<InputState>,
     icons: HashMap<IconSource, Option<Arc<RenderImage>>>,
+    fallback_icon: Option<Arc<RenderImage>>,
     /// "Já terminei" for the uninstaller currently running.
     finish: FinishSignal,
     /// Inventory loading for the current refresh; dropping it cancels the task.
@@ -87,6 +88,7 @@ impl Shell {
             error: None,
             search,
             icons: HashMap::new(),
+            fallback_icon: None,
             finish: FinishSignal::new(),
             inventory_load: None,
             collapsed: HashSet::new(),
@@ -108,9 +110,18 @@ impl Shell {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let env = match env {
-                        Some(env) => env,
-                        None => Arc::new(Environment::system().map_err(|error| error.message())?),
+                    let (env, fallback_icon) = match env {
+                        Some(env) => (env, None),
+                        None => {
+                            let env = Environment::system().map_err(|error| error.message())?;
+                            let source = IconSource {
+                                path: env.folders.system_dir().join("msiexec.exe"),
+                                index: 0,
+                            };
+                            let fallback_icon =
+                                load_icon(&source, ICON_PIXELS).and_then(render_image);
+                            (Arc::new(env), fallback_icon)
+                        }
                     };
                     let mut programs = load_programs(&env);
                     // Resolve sizes before publishing so the default size order is stable.
@@ -119,10 +130,10 @@ impl Shell {
                             program.size = Some(size);
                         }
                     }
-                    Ok::<_, String>((env, programs))
+                    Ok::<_, String>((env, programs, fallback_icon))
                 })
                 .await;
-            let (env, programs) = match loaded {
+            let (env, programs, fallback_icon) = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     this.update(cx, |this, cx| {
@@ -162,6 +173,9 @@ impl Shell {
                     .await
             };
             this.update(cx, |this, cx| {
+                if this.env.is_none() {
+                    this.fallback_icon = fallback_icon;
+                }
                 this.env = Some(env);
                 this.icons.extend(icons);
                 this.list.set_programs(programs, Date::today());
@@ -378,10 +392,13 @@ impl Shell {
             .icon
             .as_ref()
             .and_then(|source| self.icons.get(source))
-            .cloned()
-            .flatten();
+            .and_then(Option::as_ref)
+            .or(self.fallback_icon.as_ref());
         match image {
-            Some(image) => img(image).size(px(size)).flex_none().into_any_element(),
+            Some(image) => img(image.clone())
+                .size(px(size))
+                .flex_none()
+                .into_any_element(),
             None => div()
                 .size(px(size))
                 .flex_none()

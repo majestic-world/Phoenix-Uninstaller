@@ -1,12 +1,19 @@
 //! Program icons as raw BGRA pixels.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
 };
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    INSTALLPROPERTY_PRODUCTICON, MsiGetProductInfoW,
+};
 use windows::Win32::UI::Shell::SHDefExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use crate::inventory::IconSource;
 
@@ -16,6 +23,34 @@ pub struct IconImage {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+/// The icon Windows Installer cached for an installed MSI product.
+pub(crate) fn msi_product_icon(product_code: &str) -> Option<IconSource> {
+    let code = HSTRING::from(product_code);
+    let mut length = 0;
+    // SAFETY: The product code and length outlive the call. A null buffer queries the size.
+    let result =
+        unsafe { MsiGetProductInfoW(&code, INSTALLPROPERTY_PRODUCTICON, None, Some(&mut length)) };
+    if (result != ERROR_SUCCESS.0 && result != ERROR_MORE_DATA.0) || length == 0 {
+        return None;
+    }
+
+    length += 1; // The returned length excludes the terminating null.
+    let mut buffer = vec![0; length as usize];
+    // SAFETY: The buffer is writable for `length` UTF-16 code units.
+    let result = unsafe {
+        MsiGetProductInfoW(
+            &code,
+            INSTALLPROPERTY_PRODUCTICON,
+            Some(PWSTR(buffer.as_mut_ptr())),
+            Some(&mut length),
+        )
+    };
+    (result == ERROR_SUCCESS.0 && length > 0).then(|| IconSource {
+        path: OsString::from_wide(&buffer[..length as usize]).into(),
+        index: 0,
+    })
 }
 
 /// Extracts the icon at `source.index` scaled to `size` pixels, or `None` when
