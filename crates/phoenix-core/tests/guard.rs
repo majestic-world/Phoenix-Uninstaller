@@ -241,3 +241,28 @@ fn an_installed_entry_protects_the_same_entry_in_the_other_view() {
         Err(Refusal::OtherProgram)
     );
 }
+
+#[test]
+fn an_orphan_sharing_only_the_key_name_with_an_installed_program_is_not_protected() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\Live\u.exe");
+    t.entry("UninstallA", "Shared Name")
+        .string("DisplayName", "Live App")
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    t.entry("UninstallB", "Shared Name")
+        .string("DisplayName", "Old Orphan")
+        .string(
+            "UninstallString",
+            &format!("\"{}\"", t.path(r"Gone\u.exe").display()),
+        );
+    let installed: Vec<_> = load_programs(&t.env)
+        .into_iter()
+        .filter(|p| p.name == "Live App")
+        .collect();
+    let guard = Guard::new(&t.env, &installed);
+
+    assert_eq!(
+        guard.check_key(&t.registry.location(r"UninstallB\Shared Name")),
+        Ok(())
+    );
+}

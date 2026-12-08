@@ -81,3 +81,9 @@ Rejeitados com justificativa:
 - Junction intermediária no `InstallLocation` ao medir tamanho: a medição soma os arquivos do próprio programa; a regra de não seguir junctions vale para descer em pastas durante a varredura e para a pasta final.
 - Vigiar processos de subpastas do Windows: vigiar `System32` faria a espera nunca terminar; o Job Object continua acompanhando o desinstalador e seus filhos.
 - `msiexec` sem aspas em caminho com espaços e envio de links à Lixeira: mesmos motivos da segunda rodada.
+
+### Quarta rodada
+
+Aceitos e corrigidos:
+- Palavras com `-` (ex.: pasta "-Beta Suite") deixam de encerrar o caminho: só palavras com `/` são opções; um `-opção` terminado em `.exe` torna o comando ambíguo (recusa conservadora).
+- Entrada homônima entre raízes só é protegida quando chave e `DisplayName` coincidem com um programa instalado, para não esconder o órfão de outro programa.

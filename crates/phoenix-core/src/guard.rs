@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::env::{Environment, RegistryLocation};
 use crate::inventory::{InstalledProgram, protected_install_folders};
-use crate::paths;
+use crate::{paths, registry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -43,8 +43,8 @@ pub struct Guard {
     windows: String,
     known_folders: Vec<String>,
     other_programs: Vec<String>,
-    /// Uninstall entries of the programs that stay installed.
-    installed_entries: Vec<RegistryLocation>,
+    /// Uninstall entries and display names of the programs that stay installed.
+    installed_entries: Vec<(RegistryLocation, String)>,
     uninstall_roots: Vec<RegistryLocation>,
     software_roots: Vec<RegistryLocation>,
 }
@@ -67,7 +67,7 @@ impl Guard {
                 .collect(),
             installed_entries: installed
                 .iter()
-                .map(|program| program.registry_key.clone())
+                .map(|program| (program.registry_key.clone(), program.name.clone()))
                 .collect(),
             uninstall_roots: env.uninstall_roots.clone(),
             software_roots: env.software_roots.clone(),
@@ -104,19 +104,22 @@ impl Guard {
 
     pub fn check_key(&self, key: &RegistryLocation) -> Result<(), Refusal> {
         // The uninstall entry of a program that is installed (again), or a parent
-        // of it. Entries are compared by name across uninstall roots too: the
-        // inventory lists a program registered in both views once.
+        // of it. The inventory lists a program registered in both views once, so
+        // an entry in another root with the same key and display name counts too.
         let is_uninstall_entry = |location: &RegistryLocation| {
             self.uninstall_roots
                 .iter()
                 .any(|root| location.parent().as_ref() == Some(root))
         };
-        if self.installed_entries.iter().any(|entry| {
+        let key_display_name =
+            || registry::open(key).and_then(|opened| registry::string(&opened, "DisplayName"));
+        if self.installed_entries.iter().any(|(entry, name)| {
             entry.is_within(key)
                 || key.is_within(entry)
                 || (is_uninstall_entry(entry)
                     && is_uninstall_entry(key)
-                    && entry.name().eq_ignore_ascii_case(key.name()))
+                    && entry.name().eq_ignore_ascii_case(key.name())
+                    && key_display_name().is_some_and(|display| display.eq_ignore_ascii_case(name)))
         }) {
             return Err(Refusal::OtherProgram);
         }

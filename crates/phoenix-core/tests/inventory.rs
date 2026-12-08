@@ -315,3 +315,15 @@ fn a_slash_switch_holding_a_path_is_an_argument() {
         }
     );
 }
+
+#[test]
+fn a_dash_word_inside_a_folder_name_keeps_the_command_ambiguous() {
+    let t = TestEnv::new();
+    t.file(r"Apps\Tool.exe");
+    let gone = t.path(r"Apps\Tool.exe -Beta Suite\uninstall.exe");
+    let line = format!("{} /x", gone.display());
+
+    let command = command_for(&t, &line);
+
+    assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
+}

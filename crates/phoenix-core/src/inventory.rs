@@ -311,20 +311,12 @@ fn resolve_command(
     }
 }
 
-/// Whether a command-line word is an option rather than part of a path. A word
-/// starting with `/` can never be a path segment, so `/LOG=C:\x\report.exe` is
-/// an option; one starting with `-` is an option only when it names something
-/// (`-x`, `--quiet`) and holds no backslash, so `-Suite\uninstall.exe` and a
-/// lone `-` stay part of a folder name.
+/// Whether a command-line word is surely an option rather than part of a path:
+/// only a word starting with `/`, which can never begin a path segment. Words
+/// starting with `-` may be folder names ("-Beta Suite"), so they never end a
+/// path; a `-option` ending in `.exe` makes the command ambiguous instead.
 fn is_switch(token: &str) -> bool {
-    if let Some(rest) = token.strip_prefix('/') {
-        return rest.starts_with(|c: char| c.is_ascii_alphanumeric());
-    }
-    token
-        .trim_start_matches('-')
-        .starts_with(|c: char| c.is_ascii_alphanumeric())
-        && token.starts_with('-')
-        && !token.contains('\\')
+    token.starts_with('/')
 }
 
 /// The product code of an `msiexec /I{…}` or `/X{…}` command line.
@@ -355,8 +347,8 @@ enum Split {
 ///
 /// Quoted paths are taken as written. Unquoted paths consider every prefix
 /// ending in `.exe`; exactly one may exist, and no longer prefix may look like
-/// a path that vanished (the words after the existing one hold no switch such
-/// as `/x` or `--quiet`). A planted `C:\Program.exe` never runs the way it would
+/// a path that vanished (the words after the existing one hold no `/` option).
+/// A planted `C:\Program.exe` never runs the way it would
 /// with `CreateProcess` guessing, and a vanished uninstaller never falls back to
 /// a shorter path. Bare names resolve only in the Windows folders, never in the
 /// working directory.
