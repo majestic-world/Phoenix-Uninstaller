@@ -1,0 +1,4 @@
+//! Windows logic for Phoenix Uninstaller: inventory, uninstall queue, leftover
+//! scan, guard and removal. Free of UI dependencies so it can be tested headless.
+
+pub mod elevation;
