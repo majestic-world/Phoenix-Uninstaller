@@ -12,7 +12,7 @@ use phoenix_app::format::{format_date, format_size, or_dash};
 use phoenix_app::model::{DateFilter, ProgramList, SizeFilter, SortOrder};
 use phoenix_core::inventory::InstalledProgram;
 
-use super::{CONTENT_INSET, Shell, centered_message};
+use super::{CONTENT_INSET, Shell, action_cursor, centered_message};
 use crate::theme::{self, color};
 
 const ROW_HEIGHT: f32 = 60.;
@@ -169,6 +169,7 @@ impl Shell {
         row_slot().child(
             row_body()
                 .id(SharedString::from(format!("row-{id}")))
+                .cursor_pointer()
                 .hover(|style| style.bg(color(theme::ROW_HOVER)))
                 .on_click(toggle)
                 .child(
@@ -191,6 +192,7 @@ impl Shell {
                 .child(value_cell(or_dash(program.install_date, format_date)))
                 .child(
                     Button::new(SharedString::from(format!("trash-{id}")))
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .icon(
@@ -205,6 +207,7 @@ impl Shell {
     }
 
     fn render_side_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_uninstall = !self.loading && self.error.is_none() && self.list.can_uninstall();
         div()
             .w(px(300.))
             .flex_none()
@@ -249,7 +252,8 @@ impl Shell {
                     .rounded_full()
                     .w(px(220.))
                     .label(self.list.uninstall_label())
-                    .disabled(self.loading || self.error.is_some() || !self.list.can_uninstall())
+                    .cursor(action_cursor(can_uninstall))
+                    .disabled(!can_uninstall)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let selected = this.list.selected().cloned().collect();
                         this.request_uninstall(selected, cx);
@@ -302,6 +306,7 @@ fn filter_menu<T: Copy + PartialEq + 'static>(
     apply: fn(&mut ProgramList, T),
 ) -> impl IntoElement {
     Button::new(id)
+        .cursor_pointer()
         .outline()
         .rounded_full()
         .px_4()

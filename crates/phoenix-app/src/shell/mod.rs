@@ -544,9 +544,18 @@ pub(super) fn buttons(children: impl IntoIterator<Item = Button>) -> Div {
         .children(children)
 }
 
+fn action_cursor(enabled: bool) -> CursorStyle {
+    if enabled {
+        CursorStyle::PointingHand
+    } else {
+        CursorStyle::Arrow
+    }
+}
+
 /// A pill button; `primary` is the step's main action.
 pub(super) fn pill(id: impl Into<ElementId>, label: &str, primary: bool) -> Button {
     let button = Button::new(id)
+        .cursor_pointer()
         .large()
         .rounded_full()
         .min_w(px(180.))

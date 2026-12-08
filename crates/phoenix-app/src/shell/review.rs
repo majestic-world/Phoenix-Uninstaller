@@ -10,7 +10,7 @@ use phoenix_app::flow::{
 use phoenix_app::format::{format_size, plural};
 use phoenix_core::leftovers::{Confidence, LeftoverKind};
 
-use super::{Shell, buttons, dialog, headline, hint, mark, pill, ring};
+use super::{Shell, action_cursor, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
 /// Indentation of each level of the leftover tree.
@@ -47,6 +47,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx)))]));
         }
         let partial = review.selected_count() > 0 && !review.all_selected();
+        let can_remove = review.can_remove();
         dialog()
             .items_start()
             .child(
@@ -73,6 +74,7 @@ impl Shell {
             .child(
                 div().w_full().flex().items_center().child(
                     Checkbox::new("select-all")
+                        .cursor_pointer()
                         .label("Selecionar tudo")
                         .checked(review.all_selected())
                         .indeterminate(partial)
@@ -90,7 +92,8 @@ impl Shell {
                         .tooltip("Volta à lista sem remover nada")
                         .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx))),
                     pill("remove", &review.remove_label(), true)
-                        .disabled(!review.can_remove())
+                        .cursor(action_cursor(can_remove))
+                        .disabled(!can_remove)
                         .on_click(cx.listener(|this, _, _, cx| this.request_removal(cx))),
                 ])),
             )
@@ -179,7 +182,6 @@ impl Shell {
             cx.notify();
         });
         tree_row(id.clone(), if kind.is_some() { 1. } else { 0. }, 36.)
-            .cursor_pointer()
             .on_click(toggle_open)
             .child(
                 div()
@@ -406,6 +408,7 @@ fn tree_row(id: SharedString, depth: f32, height: f32) -> Stateful<Div> {
         .pl(px(8. + depth * INDENT))
         .pr_3()
         .rounded(px(6.))
+        .cursor_pointer()
         .hover(|style| style.bg(color(theme::ROW)))
 }
 

@@ -84,6 +84,7 @@ impl Shell {
             )
             .child(
                 Button::new("report-details")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .label(if self.show_details {
