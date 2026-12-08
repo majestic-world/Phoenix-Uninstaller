@@ -4,6 +4,31 @@ use phoenix_core::leftovers::ScanPhase;
 
 const UNINSTALL_SHARE: usize = 70;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum ExternalReading {
+    #[default]
+    Awaiting,
+    Measured(u8),
+    Paused(u8),
+}
+
+impl ExternalReading {
+    pub fn observe(self, sample: Option<u8>) -> Self {
+        match (sample, self) {
+            (Some(value), _) => Self::Measured(value),
+            (None, Self::Measured(last) | Self::Paused(last)) => Self::Paused(last),
+            (None, Self::Awaiting) => Self::Awaiting,
+        }
+    }
+
+    pub fn percent(self) -> u8 {
+        match self {
+            Self::Awaiting => 0,
+            Self::Measured(value) | Self::Paused(value) => value,
+        }
+    }
+}
+
 pub(super) fn uninstall_percent(index: usize, total: usize, reported: u8) -> u8 {
     ((100 * index + usize::from(reported)) * UNINSTALL_SHARE / (100 * total)) as u8
 }
@@ -47,6 +72,26 @@ impl ScanProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_samples_hold_position_before_during_and_after_uninstall() {
+        let mut reading = ExternalReading::default();
+        for (sample, expected) in [
+            (None, ExternalReading::Awaiting),
+            (Some(50), ExternalReading::Measured(50)),
+            (None, ExternalReading::Paused(50)),
+            (Some(100), ExternalReading::Measured(100)),
+            (None, ExternalReading::Paused(100)),
+            (None, ExternalReading::Paused(100)),
+        ] {
+            reading = reading.observe(sample);
+            assert_eq!(reading, expected);
+        }
+        assert_eq!(
+            uninstall_percent(0, 1, reading.percent()),
+            ScanProgress::START.percent
+        );
+    }
 
     #[test]
     fn installer_and_verification_share_one_scale() {

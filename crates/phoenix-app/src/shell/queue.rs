@@ -10,7 +10,7 @@ use phoenix_app::format::format_size;
 use phoenix_core::inventory::InstalledProgram;
 
 use super::meter::Meter;
-use super::progress::uninstall_percent;
+use super::progress::{ExternalReading, uninstall_percent};
 use super::{Shell, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
@@ -87,24 +87,55 @@ impl Shell {
         };
         let item = &items[index];
         let name = &item.program.name;
-        let (spinning, tone, title, detail, actions): (bool, u32, String, String, Vec<Button>) =
+        let (meter, tone, title, detail, actions): (Meter, u32, String, String, Vec<Button>) =
             match &item.status {
-                ItemStatus::Waiting | ItemStatus::Running => (
-                    true,
+                ItemStatus::Waiting => (
+                    Meter::Percent(uninstall_percent(index, items.len(), 0)),
                     theme::ACCENT,
-                    format!("Desinstalando {name}"),
-                    "Se o desinstalador abrir uma janela, siga as instruções dela.".to_owned(),
-                    vec![
-                        pill(("finish", index), "Já terminei", false)
-                            .tooltip(
-                                "Use quando o desinstalador passou o trabalho para outro \
-                                 programa, como o Steam, e a fila não seguiu sozinha.",
-                            )
-                            .on_click(cx.listener(|this, _, _, _| this.finish_current())),
-                    ],
+                    format!("Aguardando para desinstalar {name}"),
+                    "A desinstalação ainda não começou.".to_owned(),
+                    Vec::new(),
                 ),
+                ItemStatus::Running => {
+                    let (title, detail) = match self.external_reading {
+                        ExternalReading::Awaiting => (
+                            format!("Aguardando o desinstalador de {name}"),
+                            "Siga as instruções da janela externa, se houver. O desinstalador ainda não informou o progresso.",
+                        ),
+                        ExternalReading::Measured(100) | ExternalReading::Paused(100) => (
+                            format!("Finalizando a desinstalação de {name}"),
+                            "Aguardando o desinstalador encerrar para confirmar o resultado.",
+                        ),
+                        ExternalReading::Measured(_) => (
+                            format!("Desinstalando {name}"),
+                            "Se o desinstalador abrir uma janela, siga as instruções dela.",
+                        ),
+                        ExternalReading::Paused(_) => (
+                            format!("Aguardando o desinstalador de {name}"),
+                            "O anel mantém o último progresso informado.",
+                        ),
+                    };
+                    (
+                        Meter::Percent(uninstall_percent(
+                            index,
+                            items.len(),
+                            self.external_reading.percent(),
+                        )),
+                        theme::ACCENT,
+                        title,
+                        detail.to_owned(),
+                        vec![
+                            pill(("finish", index), "Já terminei", false)
+                                .tooltip(
+                                    "Use quando o desinstalador passou o trabalho para outro \
+                                 programa, como o Steam, e a fila não seguiu sozinha.",
+                                )
+                                .on_click(cx.listener(|this, _, _, _| this.finish_current())),
+                        ],
+                    )
+                }
                 ItemStatus::NotConfirmed { .. } => (
-                    false,
+                    Meter::Outline,
                     theme::WARNING,
                     format!("{name} continua instalado"),
                     format!(
@@ -119,7 +150,7 @@ impl Shell {
                     ],
                 ),
                 ItemStatus::UninstallerMissing => (
-                    false,
+                    Meter::Outline,
                     theme::WARNING,
                     format!("O desinstalador de {name} não foi encontrado"),
                     "Você pode procurar os restos dele mesmo assim.".to_owned(),
@@ -136,7 +167,7 @@ impl Shell {
                 | ItemStatus::OrphanToScan
                 | ItemStatus::Failed { .. }
                 | ItemStatus::Ignored => (
-                    false,
+                    Meter::Outline,
                     status_tone(&item.status),
                     name.clone(),
                     item.status.label(),
@@ -145,18 +176,7 @@ impl Shell {
             };
         dialog()
             .child(div().flex_1())
-            .child(ring(
-                if spinning {
-                    self.external_percent
-                        .map_or(Meter::Indeterminate(self.spin_turn), |p| {
-                            Meter::Percent(uninstall_percent(index, items.len(), p))
-                        })
-                } else {
-                    Meter::Outline
-                },
-                tone,
-                self.render_badge(&item.program, true),
-            ))
+            .child(ring(meter, tone, self.render_badge(&item.program, true)))
             .child(
                 div()
                     .flex()

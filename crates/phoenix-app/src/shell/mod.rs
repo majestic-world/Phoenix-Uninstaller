@@ -15,7 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable, TitleBar};
 use gpui_kit::*;
-use phoenix_app::flow::{Flow, ItemStatus, Screen, queue_focus};
+use phoenix_app::flow::{Flow, Screen};
 use phoenix_app::format::format_size;
 use phoenix_app::model::ProgramList;
 use phoenix_core::date::Date;
@@ -29,7 +29,7 @@ use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, UninstallProgress, 
 
 use crate::theme::{self, color};
 use meter::ring;
-use progress::ScanProgress;
+use progress::{ExternalReading, ScanProgress};
 
 /// Icons are extracted larger than drawn so they stay crisp on scaled displays.
 const ICON_PIXELS: u32 = 48;
@@ -56,7 +56,7 @@ pub struct Shell {
     fallback_icon: Option<Arc<RenderImage>>,
     /// "Já terminei" for the uninstaller currently running.
     finish: FinishSignal,
-    external_percent: Option<u8>,
+    external_reading: ExternalReading,
     scan_progress: ScanProgress,
     /// Inventory loading for the current refresh; dropping it cancels the task.
     inventory_load: Option<Task<()>>,
@@ -97,7 +97,7 @@ impl Shell {
             icons: HashMap::new(),
             fallback_icon: None,
             finish: FinishSignal::new(),
-            external_percent: None,
+            external_reading: ExternalReading::Awaiting,
             scan_progress: ScanProgress::START,
             inventory_load: None,
             collapsed: HashSet::new(),
@@ -227,11 +227,10 @@ impl Shell {
         };
         let finish = self.finish.clone();
         finish.reset();
-        self.external_percent = None;
+        self.external_reading = ExternalReading::Awaiting;
         let progress = UninstallProgress::default();
         let observed = progress.clone();
-        // Only redraw when the provider's reading changes. An unknown value
-        // still drives the indeterminate animation from the render loop.
+        // A missing sample changes the status, never the last measured arc.
         let observe = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -240,8 +239,9 @@ impl Shell {
                 let value = observed.percent();
                 if this
                     .update(cx, |this, cx| {
-                        if this.external_percent != value {
-                            this.external_percent = value;
+                        let next = this.external_reading.observe(value);
+                        if this.external_reading != next {
+                            this.external_reading = next;
                             cx.notify();
                         }
                     })
@@ -388,25 +388,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether a dialog with a running ring is open.
-    fn spinning(&self) -> bool {
-        match self.flow.screen() {
-            Screen::Queue(items) => queue_focus(items).is_some_and(|index| {
-                self.external_percent.is_none()
-                    && matches!(
-                        items[index].status,
-                        ItemStatus::Running | ItemStatus::Waiting
-                    )
-            }),
-            Screen::Review(_) => false,
-            Screen::Removing(_) => true,
-            Screen::Programs
-            | Screen::ConfirmUninstall(_)
-            | Screen::ConfirmRemoval(_)
-            | Screen::Report(_) => false,
-        }
-    }
-
     fn render_title_bar(&self) -> impl IntoElement {
         div()
             .relative()
@@ -512,10 +493,8 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The ring is the only sign that a long uninstaller is still being
-        // watched, so it keeps turning even when Windows animations are off
-        // (GPUI's `with_animation` freezes then).
-        if self.spinning() {
+        // Only animate while Phoenix itself is removing confirmed leftovers.
+        if matches!(self.flow.screen(), Screen::Removing(_)) {
             let elapsed = self.spin_epoch.elapsed().as_secs_f32();
             self.spin_turn = elapsed / RING_TURN.as_secs_f32() % 1.;
             window.request_animation_frame();
