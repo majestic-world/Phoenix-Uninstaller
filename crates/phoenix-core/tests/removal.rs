@@ -20,6 +20,7 @@ fn path_leftover(path: &Path, kind: LeftoverKind) -> Leftover {
         confidence: Confidence::High,
         reason: Reason::NameMatches,
         size: None,
+        contents: None,
     }
 }
 
@@ -31,6 +32,7 @@ fn key_leftover(key: RegistryLocation) -> Leftover {
         confidence: Confidence::High,
         reason: Reason::NameMatches,
         size: None,
+        contents: None,
     }
 }
 

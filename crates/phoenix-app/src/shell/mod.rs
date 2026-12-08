@@ -57,6 +57,7 @@ pub struct Shell {
     inventory_load: Option<Task<()>>,
     /// Collapsed nodes of the leftover tree: a program group alone, or one of its sections.
     collapsed: HashSet<(usize, Option<LeftoverKind>)>,
+    folder_pages: HashMap<usize, usize>,
     /// Whether the report lists every removed item.
     show_details: bool,
     /// The ring's arc turns from here, in fractions of a turn (`spin_turn`).
@@ -92,6 +93,7 @@ impl Shell {
             finish: FinishSignal::new(),
             inventory_load: None,
             collapsed: HashSet::new(),
+            folder_pages: HashMap::new(),
             show_details: false,
             spin_epoch: Instant::now(),
             spin_turn: 0.,
@@ -201,6 +203,7 @@ impl Shell {
         self.flow.confirm_uninstall();
         self.list.clear_selection();
         self.collapsed.clear();
+        self.folder_pages.clear();
         self.show_details = false;
         self.run_next(cx);
         cx.notify();

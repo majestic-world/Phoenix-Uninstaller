@@ -1,6 +1,6 @@
 //! Path helpers: environment expansion and normalized comparison.
 
-use std::fs::Metadata;
+use std::fs::{DirEntry, Metadata};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -98,17 +98,31 @@ pub(crate) fn has_directory_attribute(metadata: &Metadata) -> bool {
 
 /// Total size of the files below `path`, never entering reparse points.
 pub(crate) fn directory_size(path: &Path) -> u64 {
-    if std::fs::symlink_metadata(path).is_ok_and(|metadata| is_reparse_point(&metadata)) {
-        return 0;
+    walk_directory(path, |_, _| {}).0
+}
+
+/// Returns the byte count and whether any portion of the walk was unreadable.
+pub(crate) fn walk_directory(path: &Path, mut file: impl FnMut(&Path, &DirEntry)) -> (u64, bool) {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => return (0, true),
+        Ok(metadata) if is_reparse_point(&metadata) => return (0, false),
+        Ok(_) => {}
     }
     let mut total = 0;
+    let mut incomplete = false;
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            incomplete = true;
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                incomplete = true;
+                continue;
+            };
             let Ok(metadata) = entry.metadata() else {
+                incomplete = true;
                 continue;
             };
             if is_reparse_point(&metadata) {
@@ -118,8 +132,9 @@ pub(crate) fn directory_size(path: &Path) -> u64 {
                 pending.push(entry.path());
             } else {
                 total += metadata.len();
+                file(&dir, &entry);
             }
         }
     }
-    total
+    (total, incomplete)
 }

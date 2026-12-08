@@ -8,13 +8,14 @@ use phoenix_app::flow::{
     reason_label, success_headline, uninstalled_count,
 };
 use phoenix_app::format::{format_size, plural};
-use phoenix_core::leftovers::{Confidence, LeftoverKind};
+use phoenix_core::leftovers::{Confidence, FolderContents, LeftoverKind};
 
 use super::{Shell, action_cursor, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
 /// Indentation of each level of the leftover tree.
 const INDENT: f32 = 26.;
+const FILES_PER_PAGE: usize = 25;
 
 impl Shell {
     pub(super) fn render_review(&self, review: &Review, cx: &mut Context<Self>) -> Div {
@@ -99,7 +100,7 @@ impl Shell {
             )
     }
 
-    /// Program → kind → item, every node collapsible and with its own checkbox.
+    /// Program and kind nodes aggregate selection; folder previews are read-only siblings.
     fn render_tree(&self, review: &Review, cx: &mut Context<Self>) -> Div {
         let mut rows = Vec::new();
         for (group_index, group) in review.groups().into_iter().enumerate() {
@@ -131,15 +132,96 @@ impl Shell {
                     cx,
                 ));
                 if open {
-                    rows.extend(
-                        items
-                            .iter()
-                            .map(|&index| self.render_leftover(review, index, cx)),
-                    );
+                    for index in items {
+                        rows.push(self.render_leftover(review, index, cx));
+                        if let Some(contents) = &review.leftover(index).contents {
+                            rows.push(self.render_folder_contents(index, contents, cx));
+                        }
+                    }
                 }
             }
         }
         div().flex().flex_col().children(rows)
+    }
+
+    fn render_folder_contents(
+        &self,
+        index: usize,
+        contents: &FolderContents,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut preview = div()
+            .id(("folder-contents", index))
+            .flex()
+            .flex_col()
+            .flex_none()
+            // Nest the preview under the folder name, past its checkbox and icon.
+            .pl(px(8. + 6. * INDENT))
+            .pr_3()
+            .pb_2()
+            .text_sm();
+        if contents.incomplete {
+            preview = preview.child(
+                div()
+                    .text_color(color(theme::WARNING))
+                    .child("Lista parcial: não foi possível ler todo o conteúdo."),
+            );
+        }
+        if contents.files.is_empty() {
+            return preview.child(if contents.incomplete {
+                "Nenhum arquivo identificado na parte acessível."
+            } else {
+                "Nenhum arquivo nesta pasta ou em suas subpastas."
+            });
+        }
+        let pages = contents.files.len().div_ceil(FILES_PER_PAGE);
+        let page = self
+            .folder_pages
+            .get(&index)
+            .copied()
+            .unwrap_or(0)
+            .min(pages - 1);
+        let start = page * FILES_PER_PAGE;
+        let mut previous_parent = None;
+        for file in contents.files[start..].iter().take(FILES_PER_PAGE) {
+            let parent = file.parent();
+            if parent != previous_parent {
+                let heading = parent
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .map_or_else(|| "Nesta pasta".into(), |path| path.display().to_string());
+                preview = preview.child(div().font_weight(FontWeight::MEDIUM).child(heading));
+                previous_parent = parent;
+            }
+            if let Some(name) = file.file_name() {
+                preview = preview.child(div().pl_3().child(name.to_string_lossy().into_owned()));
+            }
+        }
+        if pages > 1 {
+            preview = preview.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        pill(("files-prev", index), "Anterior", false)
+                            .disabled(page == 0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folder_pages.insert(index, page.saturating_sub(1));
+                                cx.notify();
+                            })),
+                    )
+                    .child(format!("Página {} de {pages}", page + 1))
+                    .child(
+                        pill(("files-next", index), "Próxima", false)
+                            .disabled(page + 1 == pages)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folder_pages.insert(index, page + 1);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        preview
     }
 
     /// A program or one of its sections: chevron, checkbox, title and totals.

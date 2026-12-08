@@ -86,6 +86,13 @@ fn the_remaining_install_folder_is_offered_with_high_confidence_and_its_size() {
     )
     .unwrap();
 
+    let install = t.path(r"Program Files\Phoenix Demo App");
+    for relative in [r"data\sub\a", r"data\z", r"data\a", r"cache\b"] {
+        let path = install.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, [1]).unwrap();
+    }
+
     let leftovers = scan(&t, &snapshot);
 
     let folder =
@@ -98,7 +105,22 @@ fn the_remaining_install_folder_is_offered_with_high_confidence_and_its_size() {
             Reason::InstallFolder
         )
     );
-    assert_eq!(folder.size, Some(100));
+    assert_eq!(folder.size, Some(104));
+    assert_eq!(leftovers.len(), 1);
+    let contents = folder.contents.as_ref().unwrap();
+    assert!(!contents.incomplete);
+    assert_eq!(
+        contents.files,
+        [
+            "left.dat",
+            "unins000.exe",
+            r"cache\b",
+            r"data\a",
+            r"data\z",
+            r"data\sub\a"
+        ]
+        .map(PathBuf::from)
+    );
     assert_eq!(folder.program, snapshot.id);
 }
 
@@ -117,6 +139,13 @@ fn folders_named_after_the_product_are_found_in_data_folders() {
         find_path(&leftovers, &roaming).map(|l| l.confidence),
         Some(Confidence::High)
     );
+    let empty = find_path(&leftovers, &roaming)
+        .unwrap()
+        .contents
+        .as_ref()
+        .unwrap();
+    assert!(empty.files.is_empty());
+    assert!(!empty.incomplete);
     assert_eq!(
         find_path(&leftovers, &local).map(|l| l.confidence),
         Some(Confidence::High)
@@ -271,8 +300,22 @@ fn the_scan_does_not_follow_junctions() {
         .output()
         .unwrap();
     assert!(output.status.success());
+    std::fs::write(outside.join("external.dat"), [1; 20]).unwrap();
+    let install = t.path(r"Program Files\Phoenix Demo App");
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(install.join("linked"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
 
     let leftovers = scan(&t, &snapshot);
+    let folder = find_path(&leftovers, &install).unwrap();
+    assert_eq!(folder.size, Some(1));
+    let contents = folder.contents.as_ref().unwrap();
+    assert_eq!(contents.files, [PathBuf::from("unins000.exe")]);
+    assert!(!contents.incomplete);
 
     assert!(
         find_path(&leftovers, &link.join("Phoenix Demo App")).is_none(),

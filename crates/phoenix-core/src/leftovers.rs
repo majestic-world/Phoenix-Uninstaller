@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
@@ -60,6 +61,14 @@ pub enum Reason {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderContents {
+    /// Files relative to the leftover folder, ordered by parent and then basename.
+    pub files: Vec<PathBuf>,
+    /// Some entries could not be read; reparse points are intentionally omitted.
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leftover {
     pub program: ProgramId,
     pub kind: LeftoverKind,
@@ -68,6 +77,8 @@ pub struct Leftover {
     pub reason: Reason,
     /// Bytes on disk for files and folders.
     pub size: Option<u64>,
+    /// Read-only preview; descendants are not separate removal targets.
+    pub contents: Option<Arc<FolderContents>>,
 }
 
 /// Deepest level below a scan root that is looked at (0 = direct children).
@@ -113,8 +124,19 @@ pub fn scan_leftovers(
     let mut found = outermost(found);
     for leftover in &mut found {
         if let Location::Path(path) = &leftover.location {
-            leftover.size = Some(if path.is_dir() {
-                paths::directory_size(path)
+            leftover.size = Some(if leftover.kind == LeftoverKind::Folder {
+                let mut files = Vec::new();
+                let (size, incomplete) = paths::walk_directory(path, |dir, entry| {
+                    let parent = dir.strip_prefix(path).expect("directory below scan root");
+                    files.push(parent.join(entry.file_name()));
+                });
+                files.sort_unstable_by(|a, b| {
+                    a.parent()
+                        .cmp(&b.parent())
+                        .then_with(|| a.file_name().cmp(&b.file_name()))
+                });
+                leftover.contents = Some(Arc::new(FolderContents { files, incomplete }));
+                size
             } else {
                 file_size(path)
             });
@@ -189,6 +211,7 @@ impl<'a> Scan<'a> {
             confidence,
             reason,
             size: None,
+            contents: None,
         }
     }
 

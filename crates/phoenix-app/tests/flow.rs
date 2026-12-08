@@ -321,6 +321,7 @@ mod review {
             confidence: Confidence::High,
             reason: Reason::NameMatches,
             size: Some(10),
+            contents: None,
         }
     }
 
@@ -515,6 +516,7 @@ mod removal {
             confidence: Confidence::High,
             reason: Reason::NameMatches,
             size: None,
+            contents: None,
         }
     }
 
