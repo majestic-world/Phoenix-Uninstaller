@@ -17,7 +17,7 @@
 |---|---|---|---|
 | 01 | implemented | (ver commit) | build, clippy, fmt, janela capturada |
 | 02 | implemented | (ver commit) | testes inventory + format, janela capturada |
-| 03 | ready-for-agent | | |
+| 03 | implemented | (ver commit) | testes program_list, janela capturada |
 | 04 | ready-for-agent | | |
 | 05 | ready-for-agent | | |
 | 06 | ready-for-agent | | |
@@ -25,7 +25,7 @@
 
 ## Próximo passo
 
-Ticket 03.
+Ticket 05 (04 também liberado).
 
 ## Decisões durante a execução
 

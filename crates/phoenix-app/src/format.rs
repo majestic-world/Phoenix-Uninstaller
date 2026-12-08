@@ -27,3 +27,8 @@ pub fn format_date(date: Date) -> String {
 pub fn or_dash<T>(value: Option<T>, format: impl Fn(T) -> String) -> String {
     value.map_or_else(|| "—".to_owned(), format)
 }
+
+/// `1 programa`, `2 programas`: the quantity followed by the inflected noun phrase.
+pub fn plural(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}

@@ -32,6 +32,10 @@ pub fn apply(cx: &mut App) {
         c.primary_hover = color(ACCENT_HOVER);
         c.primary_active = color(ACCENT_ACTIVE);
         c.primary_foreground = color(0x0d1a12);
+        c.button_primary = color(ACCENT);
+        c.button_primary_hover = color(ACCENT_HOVER);
+        c.button_primary_active = color(ACCENT_ACTIVE);
+        c.button_primary_foreground = color(0x0d1a12);
         c.ring = color(ACCENT);
         c.accent = color(ROW_HOVER);
         c.accent_foreground = color(FOREGROUND);

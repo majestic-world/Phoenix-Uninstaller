@@ -39,6 +39,9 @@ fn main() {
             window_min_size: Some(size(px(960.), px(600.))),
             ..TitleBar::window_options()
         };
-        open_window(options, cx, |_, cx| cx.new(shell::Shell::new)).detach_and_log_err(cx);
+        open_window(options, cx, |window, cx| {
+            cx.new(|cx| shell::Shell::new(window, cx))
+        })
+        .detach_and_log_err(cx);
     });
 }

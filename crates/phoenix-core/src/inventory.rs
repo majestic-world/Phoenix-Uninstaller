@@ -16,6 +16,10 @@ use crate::{paths, registry};
 pub struct ProgramId(String);
 
 impl ProgramId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
     fn of(location: &RegistryLocation) -> Self {
         let hive = match location.hive {
             Hive::LocalMachine => "HKLM",
