@@ -224,3 +224,20 @@ fn the_uninstall_entry_of_an_installed_program_is_protected() {
         Err(Refusal::OtherProgram)
     );
 }
+
+#[test]
+fn an_installed_entry_protects_the_same_entry_in_the_other_view() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\Twin\u.exe");
+    for root in ["UninstallA", "UninstallB"] {
+        t.entry(root, "Twin")
+            .string("DisplayName", "Twin App")
+            .string("UninstallString", &format!("\"{}\"", exe.display()));
+    }
+    let guard = guard(&t);
+
+    assert_eq!(
+        guard.check_key(&t.registry.location(r"UninstallB\Twin")),
+        Err(Refusal::OtherProgram)
+    );
+}

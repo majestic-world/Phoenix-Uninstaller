@@ -287,3 +287,31 @@ fn a_folder_name_starting_with_a_dash_is_part_of_the_path() {
 
     assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
 }
+
+#[test]
+fn a_lone_dash_in_a_folder_name_is_not_a_switch() {
+    let t = TestEnv::new();
+    t.file(r"Apps\Tool.exe");
+    let gone = t.path(r"Apps\Tool.exe - Suite\uninstall.exe");
+    let line = format!("{} /x", gone.display());
+
+    let command = command_for(&t, &line);
+
+    assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
+}
+
+#[test]
+fn a_slash_switch_holding_a_path_is_an_argument() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\My App\unins.exe");
+
+    let command = command_for(&t, &format!(r"{} /LOG=C:\Logs\report.exe", exe.display()));
+
+    assert_eq!(
+        command,
+        UninstallCommand::Executable {
+            program: exe,
+            arguments: r"/LOG=C:\Logs\report.exe".into()
+        }
+    );
+}

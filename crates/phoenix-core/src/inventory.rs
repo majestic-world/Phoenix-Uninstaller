@@ -298,14 +298,33 @@ fn resolve_command(
     if let Some(product_code) = msiexec_product_code(&expanded) {
         return UninstallCommand::WindowsInstaller { product_code };
     }
-    let command_line = command_line.to_owned();
     match split_program(&expanded, env) {
         Split::Program(program, arguments) if program.is_file() => {
             UninstallCommand::Executable { program, arguments }
         }
-        Split::Program(..) | Split::Missing => UninstallCommand::Missing { command_line },
-        Split::Ambiguous => UninstallCommand::Ambiguous { command_line },
+        Split::Program(..) | Split::Missing => UninstallCommand::Missing {
+            command_line: command_line.to_owned(),
+        },
+        Split::Ambiguous => UninstallCommand::Ambiguous {
+            command_line: command_line.to_owned(),
+        },
     }
+}
+
+/// Whether a command-line word is an option rather than part of a path. A word
+/// starting with `/` can never be a path segment, so `/LOG=C:\x\report.exe` is
+/// an option; one starting with `-` is an option only when it names something
+/// (`-x`, `--quiet`) and holds no backslash, so `-Suite\uninstall.exe` and a
+/// lone `-` stay part of a folder name.
+fn is_switch(token: &str) -> bool {
+    if let Some(rest) = token.strip_prefix('/') {
+        return rest.starts_with(|c: char| c.is_ascii_alphanumeric());
+    }
+    token
+        .trim_start_matches('-')
+        .starts_with(|c: char| c.is_ascii_alphanumeric())
+        && token.starts_with('-')
+        && !token.contains('\\')
 }
 
 /// The product code of an `msiexec /I{…}` or `/X{…}` command line.
@@ -376,8 +395,7 @@ fn split_program(command_line: &str, env: &Environment) -> Split {
             Split::Ambiguous
         };
     };
-    // A switch has no backslash: "-Suite\uninstall.exe" is a folder, "--quiet" is not.
-    let is_switch = |token: &&str| token.starts_with(['/', '-']) && !token.contains('\\');
+    let is_switch = |token: &&str| is_switch(token);
     let longer_path_vanished = candidates
         .iter()
         .any(|&longer| longer > *end && !tokens[*end..longer].iter().any(is_switch));

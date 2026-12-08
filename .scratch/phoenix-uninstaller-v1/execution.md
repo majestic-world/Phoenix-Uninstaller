@@ -69,3 +69,15 @@ Rejeitados com justificativa:
 - Junction ancestral das raízes conhecidas: pastas conhecidas podem ser redirecionadas legitimamente (AppData/Documentos movidos); a regra da spec é não descer em junctions durante a varredura, o que se mantém.
 - Reconhecer `msiexec` sem aspas em caminho com espaços: o `msiexec` só existe em System32, cujo caminho não tem espaços.
 - Enviar junctions à Lixeira: a decisão da spec é "reparse points removidos como link"; o relatório diz que o destino foi preservado.
+
+### Terceira rodada
+
+Aceitos e corrigidos:
+- Detecção de opções: palavra iniciada por `/` seguida de letra/dígito é sempre opção (nenhum segmento de caminho começa com `/`, então `/LOG=C:\x\report.exe` é argumento); iniciada por `-` só é opção se nomear algo e não tiver `\` (um `-` isolado ou `-Suite\uninstall.exe` fazem parte do caminho).
+- Entrada reinstalada nas duas visões: o guard compara entradas de desinstalação pelo nome entre as raízes, já que o inventário lista o programa uma vez.
+- Cópia do comando só nos ramos que a usam.
+
+Rejeitados com justificativa:
+- Junction intermediária no `InstallLocation` ao medir tamanho: a medição soma os arquivos do próprio programa; a regra de não seguir junctions vale para descer em pastas durante a varredura e para a pasta final.
+- Vigiar processos de subpastas do Windows: vigiar `System32` faria a espera nunca terminar; o Job Object continua acompanhando o desinstalador e seus filhos.
+- `msiexec` sem aspas em caminho com espaços e envio de links à Lixeira: mesmos motivos da segunda rodada.
