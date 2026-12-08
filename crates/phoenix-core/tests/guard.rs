@@ -1,5 +1,7 @@
 mod common;
 
+use std::process::Command;
+
 use common::TestEnv;
 use phoenix_core::env::{Hive, RegistryLocation, RegistryView};
 use phoenix_core::guard::{Guard, Refusal};
@@ -179,4 +181,46 @@ fn dot_segments_are_resolved_before_checking() {
         .join(r"Vendor\..\..\Windows\System32");
 
     assert_eq!(guard.check_path(&sneaky), Err(Refusal::SystemFolder));
+}
+
+#[test]
+fn a_program_installed_through_a_junction_stays_protected() {
+    let t = TestEnv::new();
+    let real = t.path(r"GamesDrive\Real Game");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = t.path(r"Program Files\Real Game");
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&real)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let exe = t.file(r"GamesDrive\Real Game\u.exe");
+    t.entry("UninstallA", "Game")
+        .string("DisplayName", "Real Game")
+        .string("InstallLocation", &link.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let guard = guard(&t);
+
+    assert_eq!(guard.check_path(&link), Err(Refusal::OtherProgram));
+    assert_eq!(
+        guard.check_path(&real.join("saves")),
+        Err(Refusal::OtherProgram)
+    );
+}
+
+#[test]
+fn the_uninstall_entry_of_an_installed_program_is_protected() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\Live\u.exe");
+    t.entry("UninstallA", "Live")
+        .string("DisplayName", "Live App")
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let guard = guard(&t);
+
+    assert_eq!(
+        guard.check_key(&t.registry.location(r"UninstallA\Live")),
+        Err(Refusal::OtherProgram)
+    );
 }

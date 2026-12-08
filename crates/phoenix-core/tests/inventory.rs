@@ -245,7 +245,7 @@ fn an_unquoted_command_with_several_existing_executable_prefixes_is_not_run() {
 
     let command = command_for(&t, &line);
 
-    assert_eq!(command, UninstallCommand::Missing { command_line: line });
+    assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
 }
 
 #[test]
@@ -257,5 +257,33 @@ fn an_unquoted_command_whose_executable_is_gone_never_falls_back_to_a_shorter_on
 
     let command = command_for(&t, &line);
 
-    assert_eq!(command, UninstallCommand::Missing { command_line: line });
+    assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
+}
+
+#[test]
+fn switches_after_the_executable_do_not_make_it_ambiguous() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\My App\unins.exe");
+
+    let command = command_for(&t, &format!("{} /log=report.exe --quiet", exe.display()));
+
+    assert_eq!(
+        command,
+        UninstallCommand::Executable {
+            program: exe,
+            arguments: "/log=report.exe --quiet".into()
+        }
+    );
+}
+
+#[test]
+fn a_folder_name_starting_with_a_dash_is_part_of_the_path() {
+    let t = TestEnv::new();
+    t.file(r"Apps\Tool.exe");
+    let real = t.file(r"Apps\Tool.exe -Suite\uninstall.exe");
+    let line = format!("{} /x", real.display());
+
+    let command = command_for(&t, &line);
+
+    assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
 }

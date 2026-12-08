@@ -32,3 +32,40 @@ Validação integrada e revisão final (code-review desde base_sha).
 - Elevação em tempo de execução (relançamento `runas`) em vez de manifesto `requireAdministrator`, porque o GPUI já embute um manifesto. Debug roda sem elevação.
 - `rustybuzz` removido dos overrides do perfil dev (não existe no grafo).
 - O falso desinstalador de teste é um `[[bin]]` do core (`fake-uninstaller`), usado via `CARGO_BIN_EXE_*`.
+
+## Revisão final (code-review desde base_sha)
+
+Dois revisores independentes, somente leitura (Standards e Spec). Achados aceitos e corrigidos:
+
+- **Spec/Standards P1:** `InstallLocation` compartilhado (ex.: `C:\Program Files`) virava evidência de atalhos e chaves de terceiros → a fotografia descarta pastas compartilhadas; pastas do desinstalador/ícone só contam como evidência quando pertencem ao programa (nome ou GUID); penalidade por nome agora considera todas as edições instaladas.
+- **P1:** a revalidação liberava a pasta de um programa reinstalado → só entradas órfãs (desinstalador ausente) deixam de proteger a própria pasta; a remoção também confere o caminho real (pai resolvido) contra o guard.
+- **P1:** acesso negado ao registro contava como chave ausente → `exists` só é falso para "não encontrado".
+- **P1:** `..` não era resolvido → normalização lexical de `.`/`..`.
+- **P1:** prefixos ambíguos sem aspas → só executa quando o maior prefixo `.exe` antes do primeiro switch existe e é o único existente.
+- **P1:** pasta conhecida inexistente abortava o inventário → `KF_FLAG_DONT_VERIFY`.
+- **P1:** `InstallLocation` que é junction era medido pelo destino → não é medido.
+- **P2:** `WindowsInstaller=1` com GUID passa a desinstalar sempre via `msiexec /X`.
+- **P2:** backups no mesmo segundo podiam colidir → pasta única com sufixo.
+- **P2:** junction removida aparecia como "na Lixeira" → resultado próprio "Link removido; o destino foi preservado".
+- **P2:** faixa "1–10 GB" passou a incluir 10 GB.
+- **Standards:** imports no topo dos módulos (sem `use` dentro de funções nem caminhos qualificados em assinaturas), `match` exaustivo sem `_`/`other` sobre enums do projeto, "Remover 1 item"/"Remover N itens", falha ao pedir elevação mostra diálogo em pt-BR, abertura de chave por visão centralizada.
+
+Achados mantidos de propósito:
+- `other => panic!` em testes: asserção de tela inesperada, não lógica de produção.
+- Junctions são removidas como link (não vão para a Lixeira), conforme a decisão "reparse points removidos como link"; o relatório agora diz isso.
+
+### Segunda rodada (revisão das correções)
+
+Aceitos e corrigidos:
+- Comando sem aspas ambíguo virava "Desinstalador não encontrado" (falso órfão) → variante própria `Ambiguous`, nunca executada, resultado "Falhou"; a regra considera todos os prefixos `.exe` e um token iniciado por `-`/`/` só é switch se não tiver `\`.
+- Programas instalados por junction perdiam a proteção → o guard protege a pasta (mesmo sendo link) e o destino resolvido.
+- Entrada de desinstalação de programa reinstalado podia ser apagada → o guard protege as entradas dos programas que continuam instalados.
+- Órfão MSI (produto desconhecido para o Windows Installer, código 1605) continuava protegido → órfão = executável ausente ou `MsiQueryProductState` desconhecido.
+- `InstallLocation` dentro da pasta do Windows era aceito como evidência → tratado como pasta compartilhada.
+- Atalhos para pastas do desinstalador/ícone eram evidência (fora do que a spec pede) → só a pasta de instalação qualifica um atalho.
+- Tipos qualificados restantes nos testes → imports no topo.
+
+Rejeitados com justificativa:
+- Junction ancestral das raízes conhecidas: pastas conhecidas podem ser redirecionadas legitimamente (AppData/Documentos movidos); a regra da spec é não descer em junctions durante a varredura, o que se mantém.
+- Reconhecer `msiexec` sem aspas em caminho com espaços: o `msiexec` só existe em System32, cujo caminho não tem espaços.
+- Enviar junctions à Lixeira: a decisão da spec é "reparse points removidos como link"; o relatório diz que o destino foi preservado.

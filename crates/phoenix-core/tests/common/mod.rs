@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use phoenix_core::env::{Environment, Hive, KnownFolders, RegistryLocation, RegistryView};
+use tempfile::TempDir;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
 use windows::core::HSTRING;
 use windows_registry::{CURRENT_USER, Key};
@@ -86,7 +87,7 @@ impl Entry {
 
 pub struct TestEnv {
     pub registry: TestRegistry,
-    pub dir: tempfile::TempDir,
+    pub dir: TempDir,
     pub env: Environment,
 }
 

@@ -19,7 +19,7 @@ use windows::core::{HSTRING, Result as WindowsResult};
 use crate::com::Apartment;
 use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
 use crate::guard::{Guard, Refusal};
-use crate::inventory::{InstalledProgram, UninstallCommand};
+use crate::inventory::{InstalledProgram, is_orphan};
 use crate::leftovers::{Leftover, Location};
 use crate::{paths, registry};
 
@@ -46,7 +46,8 @@ pub struct RemovalReport {
 /// Removes `items` one by one; a failure never stops the others. `installed` is
 /// the current inventory: install folders of programs that stay installed are
 /// protected, including a program reinstalled since the scan. Only orphan
-/// entries being cleaned (their uninstaller is missing) do not protect their folder.
+/// entries being cleaned (uninstaller gone, or product unknown to Windows
+/// Installer) do not protect their own folder and entry.
 pub fn remove_leftovers(
     items: &[Leftover],
     installed: &[InstalledProgram],
@@ -56,8 +57,7 @@ pub fn remove_leftovers(
     let staying: Vec<InstalledProgram> = installed
         .iter()
         .filter(|program| {
-            let orphan = matches!(program.uninstaller, UninstallCommand::Missing { .. });
-            !(orphan && items.iter().any(|item| item.program == program.id))
+            !(is_orphan(program) && items.iter().any(|item| item.program == program.id))
         })
         .cloned()
         .collect();

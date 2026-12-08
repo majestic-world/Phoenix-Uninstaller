@@ -137,8 +137,7 @@ struct Scan<'a> {
     install: Option<String>,
     /// Related folders that belong to this program (see `owned_related_folders`).
     owned_related: Vec<PathBuf>,
-    /// Normalized install folder and owned related folders: shortcut targets
-    /// inside them are leftovers.
+    /// Normalized install folder: shortcut targets inside it are leftovers.
     program_folders: Vec<String>,
     known_folders: Vec<String>,
 }
@@ -158,11 +157,7 @@ impl<'a> Scan<'a> {
             .collect();
         let install = snapshot.install_location.as_deref().map(paths::normalize);
         let owned_related = owned_related_folders(snapshot, &names);
-        let program_folders = install
-            .iter()
-            .cloned()
-            .chain(owned_related.iter().map(|folder| paths::normalize(folder)))
-            .collect();
+        let program_folders = install.iter().cloned().collect();
         Self {
             snapshot,
             names,

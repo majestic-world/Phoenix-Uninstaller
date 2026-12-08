@@ -62,7 +62,9 @@ impl ProgramSnapshot {
         let windows = paths::normalize(&env.folders.windows);
         let uninstaller_dir = match &program.uninstaller {
             UninstallCommand::Executable { program, .. } => program.parent(),
-            UninstallCommand::WindowsInstaller { .. } | UninstallCommand::Missing { .. } => None,
+            UninstallCommand::WindowsInstaller { .. }
+            | UninstallCommand::Missing { .. }
+            | UninstallCommand::Ambiguous { .. } => None,
         };
         let icon_dir = program.icon.as_ref().and_then(|icon| icon.path.parent());
         let mut related_folders: Vec<PathBuf> = Vec::new();
@@ -84,9 +86,9 @@ impl ProgramSnapshot {
         }
         let product_code = match &program.uninstaller {
             UninstallCommand::WindowsInstaller { product_code } => Some(product_code.clone()),
-            UninstallCommand::Executable { .. } | UninstallCommand::Missing { .. } => {
-                guid(program.registry_key.name())
-            }
+            UninstallCommand::Executable { .. }
+            | UninstallCommand::Missing { .. }
+            | UninstallCommand::Ambiguous { .. } => guid(program.registry_key.name()),
         };
         Self {
             id: program.id.clone(),
@@ -141,6 +143,12 @@ pub fn uninstall(
     env: &Environment,
     finish: &FinishSignal,
 ) -> UninstallOutcome {
+    if matches!(program.uninstaller, UninstallCommand::Ambiguous { .. }) {
+        return UninstallOutcome::Failed {
+            reason: "o comando de desinstalação é ambíguo; o desinstalador não foi executado"
+                .to_owned(),
+        };
+    }
     let Some((executable, arguments)) = program.uninstaller.launch(env) else {
         return UninstallOutcome::UninstallerMissing;
     };

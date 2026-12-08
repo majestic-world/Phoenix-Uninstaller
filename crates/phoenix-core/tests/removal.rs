@@ -8,9 +8,9 @@ use std::process::Command;
 use common::TestEnv;
 use phoenix_core::env::RegistryLocation;
 use phoenix_core::guard::Refusal;
-use phoenix_core::inventory::{ProgramId, load_programs};
+use phoenix_core::inventory::{InstalledProgram, ProgramId, load_programs};
 use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
-use phoenix_core::removal::{RemovalResult, remove_leftovers};
+use phoenix_core::removal::{RemovalReport, RemovalResult, remove_leftovers};
 
 fn path_leftover(path: &Path, kind: LeftoverKind) -> Leftover {
     Leftover {
@@ -34,7 +34,7 @@ fn key_leftover(key: RegistryLocation) -> Leftover {
     }
 }
 
-fn remove(t: &TestEnv, items: &[Leftover]) -> phoenix_core::removal::RemovalReport {
+fn remove(t: &TestEnv, items: &[Leftover]) -> RemovalReport {
     remove_leftovers(items, &load_programs(&t.env), &t.env)
 }
 
@@ -221,7 +221,7 @@ fn a_failure_does_not_stop_the_other_removals() {
     );
 }
 
-fn leftover_of(program: &phoenix_core::inventory::InstalledProgram, path: &Path) -> Leftover {
+fn leftover_of(program: &InstalledProgram, path: &Path) -> Leftover {
     Leftover {
         program: program.id.clone(),
         ..path_leftover(path, LeftoverKind::Folder)
@@ -301,4 +301,45 @@ fn removals_in_the_same_second_never_share_a_backup_folder() {
     }
 
     assert_ne!(folders[0], folders[1]);
+}
+
+#[test]
+fn an_msi_entry_unknown_to_windows_installer_does_not_protect_its_folder() {
+    let t = TestEnv::new();
+    let install = dir_with_file(&t, r"Program Files\Ghost Msi");
+    t.entry("UninstallA", "{0F0F0F0F-1111-2222-3333-444455556666}")
+        .string("DisplayName", "Ghost Msi")
+        .dword("WindowsInstaller", 1)
+        .string("InstallLocation", &install.display().to_string())
+        .string(
+            "UninstallString",
+            "MsiExec.exe /X{0F0F0F0F-1111-2222-3333-444455556666}",
+        );
+    let program = load_programs(&t.env).remove(0);
+
+    let report = remove(&t, &[leftover_of(&program, &install)]);
+
+    assert_eq!(report.items[0].1, RemovalResult::Removed);
+}
+
+#[test]
+fn the_entry_of_a_program_reinstalled_before_the_removal_is_kept() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\Comeback\unins.exe");
+    t.entry("UninstallA", "Comeback")
+        .string("DisplayName", "Comeback")
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+    let entry = Leftover {
+        program: program.id.clone(),
+        ..key_leftover(program.registry_key.clone())
+    };
+
+    let report = remove(&t, &[entry]);
+
+    assert_eq!(
+        report.items[0].1,
+        RemovalResult::Refused(Refusal::OtherProgram)
+    );
+    assert!(t.registry.exists(r"UninstallA\Comeback"));
 }

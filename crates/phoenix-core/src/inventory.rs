@@ -5,6 +5,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    INSTALLSTATE_UNKNOWN, MsiQueryProductStateW,
+};
+use windows::core::HSTRING;
 use windows_registry::Key;
 
 pub use crate::icon::{IconImage, load_icon};
@@ -77,10 +81,14 @@ pub enum UninstallCommand {
     Missing {
         command_line: String,
     },
+    /// An unquoted command line that could name more than one executable; it is never run.
+    Ambiguous {
+        command_line: String,
+    },
 }
 
 impl UninstallCommand {
-    /// Program and arguments to launch, or `None` when the uninstaller is missing.
+    /// Program and arguments to launch, or `None` when the uninstaller is missing or ambiguous.
     pub fn launch(&self, env: &Environment) -> Option<(PathBuf, String)> {
         match self {
             Self::Executable { program, arguments } => Some((program.clone(), arguments.clone())),
@@ -88,7 +96,7 @@ impl UninstallCommand {
                 env.folders.system_dir().join("msiexec.exe"),
                 format!("/X{product_code}"),
             )),
-            Self::Missing { .. } => None,
+            Self::Missing { .. } | Self::Ambiguous { .. } => None,
         }
     }
 }
@@ -158,11 +166,49 @@ pub(crate) fn dedicated_install_folder<'a>(
 pub(crate) fn is_shared_folder(path: &Path, env: &Environment) -> bool {
     let normalized = paths::normalize(path);
     paths::is_drive_root(&normalized)
+        || paths::is_within(&normalized, &paths::normalize(&env.folders.windows))
         || env
             .folders
             .all()
             .iter()
             .any(|folder| paths::is_within(&paths::normalize(folder), &normalized))
+}
+
+/// Normalized folders the guard protects for an installed program: its install
+/// folder when it exists and is not shared, and, when that folder is a junction
+/// or symlink (a game moved to another drive), the folder it points to as well.
+pub(crate) fn protected_install_folders(
+    program: &InstalledProgram,
+    env: &Environment,
+) -> Vec<String> {
+    let Some(location) = program.install_location.as_deref() else {
+        return Vec::new();
+    };
+    if std::fs::symlink_metadata(location).is_err() || is_shared_folder(location, env) {
+        return Vec::new();
+    }
+    let mut folders = vec![paths::normalize(location)];
+    if let Ok(real) = std::fs::canonicalize(location) {
+        let real = paths::normalize(&real);
+        if !folders.contains(&real) && !is_shared_folder(Path::new(&real), env) {
+            folders.push(real);
+        }
+    }
+    folders
+}
+
+/// Whether the entry no longer has a working uninstaller: its executable is
+/// gone, or Windows Installer does not know its product anymore.
+pub(crate) fn is_orphan(program: &InstalledProgram) -> bool {
+    match &program.uninstaller {
+        UninstallCommand::Missing { .. } => true,
+        UninstallCommand::WindowsInstaller { product_code } => {
+            let code = HSTRING::from(product_code.as_str());
+            // SAFETY: the product code outlives the call.
+            unsafe { MsiQueryProductStateW(&code) == INSTALLSTATE_UNKNOWN }
+        }
+        UninstallCommand::Executable { .. } | UninstallCommand::Ambiguous { .. } => false,
+    }
 }
 
 /// Whether an uninstall entry still exists.
@@ -192,7 +238,9 @@ fn read_entry(
                 path: program.clone(),
                 index: 0,
             }),
-            UninstallCommand::WindowsInstaller { .. } | UninstallCommand::Missing { .. } => None,
+            UninstallCommand::WindowsInstaller { .. }
+            | UninstallCommand::Missing { .. }
+            | UninstallCommand::Ambiguous { .. } => None,
         });
     Some(InstalledProgram {
         id: ProgramId::of(&location),
@@ -250,13 +298,13 @@ fn resolve_command(
     if let Some(product_code) = msiexec_product_code(&expanded) {
         return UninstallCommand::WindowsInstaller { product_code };
     }
+    let command_line = command_line.to_owned();
     match split_program(&expanded, env) {
-        Some((program, arguments)) if program.is_file() => {
+        Split::Program(program, arguments) if program.is_file() => {
             UninstallCommand::Executable { program, arguments }
         }
-        _ => UninstallCommand::Missing {
-            command_line: command_line.to_owned(),
-        },
+        Split::Program(..) | Split::Missing => UninstallCommand::Missing { command_line },
+        Split::Ambiguous => UninstallCommand::Ambiguous { command_line },
     }
 }
 
@@ -276,45 +324,68 @@ fn msiexec_product_code(command_line: &str) -> Option<String> {
     }
 }
 
-/// Splits a command line into an explicit program path and its arguments, or
-/// `None` when the program cannot be told apart safely.
+enum Split {
+    Program(PathBuf, String),
+    /// No executable of the command line exists.
+    Missing,
+    /// The command line could name more than one executable.
+    Ambiguous,
+}
+
+/// Splits a command line into an explicit program path and its arguments.
 ///
 /// Quoted paths are taken as written. Unquoted paths consider every prefix
-/// ending in `.exe` before the first switch (`/x`, `-x`): the longest one must
-/// exist and be the only one that exists. A planted `C:\Program.exe` never runs
-/// the way it would with `CreateProcess` guessing, and a vanished uninstaller
-/// never falls back to a shorter path. Bare names resolve only in the Windows
-/// folders, never in the working directory.
-fn split_program(command_line: &str, env: &Environment) -> Option<(PathBuf, String)> {
+/// ending in `.exe`; exactly one may exist, and no longer prefix may look like
+/// a path that vanished (the words after the existing one hold no switch such
+/// as `/x` or `--quiet`). A planted `C:\Program.exe` never runs the way it would
+/// with `CreateProcess` guessing, and a vanished uninstaller never falls back to
+/// a shorter path. Bare names resolve only in the Windows folders, never in the
+/// working directory.
+fn split_program(command_line: &str, env: &Environment) -> Split {
     if let Some(rest) = command_line.strip_prefix('"') {
-        let (program, arguments) = rest.split_once('"')?;
-        return Some((resolve_bare(program, env), arguments.trim().to_owned()));
+        return match rest.split_once('"') {
+            Some((program, arguments)) => {
+                Split::Program(resolve_bare(program, env), arguments.trim().to_owned())
+            }
+            None => Split::Missing,
+        };
     }
     let tokens: Vec<&str> = command_line.split(' ').collect();
-    let path_tokens = tokens
-        .iter()
-        .skip(1)
-        .position(|token| token.starts_with(['/', '-']))
-        .map_or(tokens.len(), |switch| switch + 1);
-    let candidates: Vec<usize> = (1..=path_tokens)
-        .rev()
-        .filter(|&end| tokens[..end].join(" ").to_lowercase().ends_with(".exe"))
-        .collect();
     let split_at = |end: usize| {
         (
             resolve_bare(&tokens[..end].join(" "), env),
             tokens[end..].join(" ").trim().to_owned(),
         )
     };
-    let Some(&longest) = candidates.first() else {
-        return Some(split_at(1));
-    };
-    let existing = candidates
+    let candidates: Vec<usize> = (1..=tokens.len())
+        .filter(|&end| tokens[..end].join(" ").to_lowercase().ends_with(".exe"))
+        .collect();
+    if candidates.is_empty() {
+        let (program, arguments) = split_at(1);
+        return Split::Program(program, arguments);
+    }
+    let existing: Vec<usize> = candidates
         .iter()
-        .filter(|&&end| split_at(end).0.is_file())
-        .count();
-    let (program, arguments) = split_at(longest);
-    (existing == 1 && program.is_file()).then_some((program, arguments))
+        .copied()
+        .filter(|&end| split_at(end).0.is_file())
+        .collect();
+    let [end] = existing.as_slice() else {
+        return if existing.is_empty() {
+            Split::Missing
+        } else {
+            Split::Ambiguous
+        };
+    };
+    // A switch has no backslash: "-Suite\uninstall.exe" is a folder, "--quiet" is not.
+    let is_switch = |token: &&str| token.starts_with(['/', '-']) && !token.contains('\\');
+    let longer_path_vanished = candidates
+        .iter()
+        .any(|&longer| longer > *end && !tokens[*end..longer].iter().any(is_switch));
+    if longer_path_vanished {
+        return Split::Ambiguous;
+    }
+    let (program, arguments) = split_at(*end);
+    Split::Program(program, arguments)
 }
 
 fn resolve_bare(program: &str, env: &Environment) -> PathBuf {

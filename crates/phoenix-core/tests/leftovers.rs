@@ -447,3 +447,18 @@ fn a_name_also_used_by_an_installed_edition_gets_lower_confidence() {
         Some(Confidence::Low)
     );
 }
+
+#[test]
+fn a_windows_subfolder_is_not_an_install_folder() {
+    let t = TestEnv::new();
+    let system = t.env.folders.system_dir();
+    std::fs::create_dir_all(&system).unwrap();
+    let exe = t.file(r"Program Files\Driver Tool\unins.exe");
+    t.entry("UninstallA", "Driver")
+        .string("DisplayName", "Driver Tool")
+        .string("InstallLocation", &system.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+
+    assert_eq!(ProgramSnapshot::of(&program, &t.env).install_location, None);
+}

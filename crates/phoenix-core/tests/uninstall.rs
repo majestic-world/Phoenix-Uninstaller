@@ -200,3 +200,21 @@ fn snapshot_keeps_what_the_scan_needs_after_the_entry_is_gone() {
     );
     assert_eq!(snapshot.registry_key, program.registry_key);
 }
+
+#[test]
+fn an_ambiguous_uninstaller_is_never_run() {
+    let t = TestEnv::new();
+    t.file(r"Apps\Tool.exe");
+    let real = t.file(r"Apps\Tool.exe Suite\uninstall.exe");
+    t.entry("UninstallA", "Amb")
+        .string("DisplayName", "Ambiguous App")
+        .string("UninstallString", &format!("{} /x", real.display()));
+    let program = load_programs(&t.env).remove(0);
+
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new());
+
+    assert!(
+        matches!(outcome, UninstallOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+}

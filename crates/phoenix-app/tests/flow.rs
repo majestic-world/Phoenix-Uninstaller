@@ -1,4 +1,4 @@
-use phoenix_app::flow::{Flow, ItemStatus, Screen};
+use phoenix_app::flow::{Flow, ItemStatus, Review, Screen};
 use phoenix_core::env::{Hive, RegistryLocation, RegistryView};
 use phoenix_core::inventory::{InstalledProgram, ProgramId, UninstallCommand};
 use phoenix_core::uninstall::{ProgramSnapshot, UninstallOutcome};
@@ -272,7 +272,7 @@ mod review {
         flow
     }
 
-    fn review(flow: &Flow) -> &phoenix_app::flow::Review {
+    fn review(flow: &Flow) -> &Review {
         match flow.screen() {
             Screen::Review(review) => review,
             other => panic!("not on the review screen: {other:?}"),

@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::env::{Environment, RegistryLocation};
-use crate::inventory::{InstalledProgram, dedicated_install_folder};
+use crate::inventory::{InstalledProgram, protected_install_folders};
 use crate::paths;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +16,8 @@ pub enum Refusal {
     KnownFolder,
     /// A folder that contains a known folder.
     ContainsKnownFolder,
-    /// The install folder of another installed program, inside it or a parent of it.
+    /// The install folder or uninstall entry of another installed program,
+    /// something inside it or a parent of it.
     OtherProgram,
     ProtectedKey,
 }
@@ -42,12 +43,15 @@ pub struct Guard {
     windows: String,
     known_folders: Vec<String>,
     other_programs: Vec<String>,
+    /// Uninstall entries of the programs that stay installed.
+    installed_entries: Vec<RegistryLocation>,
     uninstall_roots: Vec<RegistryLocation>,
     software_roots: Vec<RegistryLocation>,
 }
 
 impl Guard {
-    /// `installed` are the programs that stay installed; their install folders are protected.
+    /// `installed` are the programs that stay installed; their install folders
+    /// (and the folders those point to) and their uninstall entries are protected.
     pub fn new(env: &Environment, installed: &[InstalledProgram]) -> Self {
         Self {
             windows: paths::normalize(&env.folders.windows),
@@ -59,8 +63,11 @@ impl Guard {
                 .collect(),
             other_programs: installed
                 .iter()
-                .filter_map(|program| dedicated_install_folder(program, env))
-                .map(paths::normalize)
+                .flat_map(|program| protected_install_folders(program, env))
+                .collect(),
+            installed_entries: installed
+                .iter()
+                .map(|program| program.registry_key.clone())
                 .collect(),
             uninstall_roots: env.uninstall_roots.clone(),
             software_roots: env.software_roots.clone(),
@@ -96,6 +103,14 @@ impl Guard {
     }
 
     pub fn check_key(&self, key: &RegistryLocation) -> Result<(), Refusal> {
+        // The uninstall entry of a program that is installed (again), or a parent of it.
+        if self
+            .installed_entries
+            .iter()
+            .any(|entry| entry.is_within(key) || key.is_within(entry))
+        {
+            return Err(Refusal::OtherProgram);
+        }
         // Entries below an uninstall root are uninstall entries, e.g. orphans.
         if self
             .uninstall_roots
