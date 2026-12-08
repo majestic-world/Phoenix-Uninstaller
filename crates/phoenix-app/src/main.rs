@@ -10,7 +10,16 @@ use gpui_kit::*;
 use phoenix_core::elevation::{self, RelaunchOutcome};
 
 // Icons the default component set does not include.
-assets::icon_assets!(ExtraIcons, [Trash]);
+assets::icon_assets!(
+    ExtraIcons,
+    [
+        Trash,
+        FolderCheck,
+        DatabaseCheck,
+        PackageCheck,
+        TriangleAlert
+    ]
+);
 
 /// The component library's default icons plus `ExtraIcons`.
 struct AppAssets;

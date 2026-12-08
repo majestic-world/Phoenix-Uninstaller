@@ -163,6 +163,31 @@ impl Review {
         self.selected.len()
     }
 
+    /// How many of `indices` are selected; drives a group's checkbox.
+    pub fn selected_in(&self, indices: &[usize]) -> usize {
+        indices
+            .iter()
+            .filter(|index| self.selected.contains(index))
+            .count()
+    }
+
+    /// A group's checkbox: selects every item of the group, or clears them when
+    /// all are already selected.
+    pub fn toggle_group(&mut self, indices: &[usize]) {
+        if self.selected_in(indices) == indices.len() {
+            for index in indices {
+                self.selected.remove(index);
+            }
+        } else {
+            self.selected.extend(
+                indices
+                    .iter()
+                    .copied()
+                    .filter(|&index| index < self.leftovers.len()),
+            );
+        }
+    }
+
     pub fn can_remove(&self) -> bool {
         !self.selected.is_empty()
     }
@@ -185,6 +210,14 @@ impl Review {
     }
 }
 
+/// The end of a flow that removed leftovers.
+#[derive(Debug)]
+pub struct Report {
+    /// The queue as it ended, in order.
+    pub results: Vec<QueueItem>,
+    pub removal: RemovalReport,
+}
+
 #[derive(Debug)]
 pub enum Screen {
     Programs,
@@ -194,7 +227,7 @@ pub enum Screen {
     /// "Remover selecionados" asked for; the review stays underneath.
     ConfirmRemoval(Review),
     Removing(Review),
-    Report(RemovalReport),
+    Report(Report),
 }
 
 #[derive(Debug)]
@@ -382,9 +415,10 @@ impl Flow {
         }
     }
 
-    pub fn removal_finished(&mut self, report: RemovalReport) {
-        if matches!(self.screen, Screen::Removing(_)) {
-            self.screen = Screen::Report(report);
+    pub fn removal_finished(&mut self, removal: RemovalReport) {
+        if let Screen::Removing(review) = &mut self.screen {
+            let results = std::mem::take(&mut review.results);
+            self.screen = Screen::Report(Report { results, removal });
         }
     }
 
@@ -427,6 +461,99 @@ impl Flow {
             | Screen::Report(_) => None,
         }
     }
+}
+
+/// The item the uninstall dialog shows: the running one, else the first awaiting
+/// a decision, else the next to run. `None` once every item is settled.
+pub fn queue_focus(items: &[QueueItem]) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| item.status == ItemStatus::Running)
+        .or_else(|| items.iter().position(|item| item.status.awaits_decision()))
+        .or_else(|| {
+            items
+                .iter()
+                .position(|item| item.status == ItemStatus::Waiting)
+        })
+}
+
+/// Programs whose removal the registry confirmed.
+pub fn uninstalled_count(results: &[QueueItem]) -> usize {
+    results
+        .iter()
+        .filter(|item| matches!(item.status, ItemStatus::Removed { .. }))
+        .count()
+}
+
+/// The question of the uninstall confirmation.
+pub fn confirm_question(count: usize) -> String {
+    match count {
+        1 => "Deseja realmente desinstalar o programa selecionado?".to_owned(),
+        count => format!("Deseja realmente desinstalar os {count} programas selecionados?"),
+    }
+}
+
+/// Title of the report; a cleanup of orphans alone uninstalled nothing.
+pub fn report_headline(uninstalled: usize) -> String {
+    match uninstalled {
+        0 => "Limpeza concluída".to_owned(),
+        count => success_headline(count),
+    }
+}
+
+/// Title of the dialog that ends a flow.
+pub fn success_headline(uninstalled: usize) -> String {
+    match uninstalled {
+        0 => "Nenhum programa foi desinstalado".to_owned(),
+        count => format!(
+            "Você desinstalou com sucesso {}",
+            plural(count, "programa", "programas")
+        ),
+    }
+}
+
+/// Title of the leftover review.
+pub fn leftovers_headline(uninstalled: usize) -> String {
+    match uninstalled {
+        0 => "Restos encontrados".to_owned(),
+        count => format!(
+            "{}, mas ainda restam estes itens:",
+            plural(count, "programa desinstalado", "programas desinstalados")
+        ),
+    }
+}
+
+/// What a removal actually took away.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RemovalTotals {
+    pub registry_keys: usize,
+    /// Files, folders and shortcuts.
+    pub paths: usize,
+    /// Size of the removed paths, as measured by the scan.
+    pub bytes: u64,
+}
+
+pub fn removal_totals(report: &RemovalReport) -> RemovalTotals {
+    let mut totals = RemovalTotals::default();
+    for (item, result) in &report.items {
+        let removed = match result {
+            RemovalResult::Removed | RemovalResult::Unlinked => true,
+            RemovalResult::AlreadyGone | RemovalResult::Refused(_) | RemovalResult::Failed(_) => {
+                false
+            }
+        };
+        if !removed {
+            continue;
+        }
+        match item.location {
+            Location::Registry(_) => totals.registry_keys += 1,
+            Location::Path(_) => {
+                totals.paths += 1;
+                totals.bytes += item.size.unwrap_or(0);
+            }
+        }
+    }
+    totals
 }
 
 pub fn kind_label(kind: LeftoverKind) -> &'static str {

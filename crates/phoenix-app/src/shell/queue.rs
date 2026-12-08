@@ -1,13 +1,15 @@
-//! Uninstall confirmation and the queue screen.
+//! The uninstall confirmation and the queue dialogs.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::*;
-use phoenix_app::flow::{ItemStatus, QueueItem, Screen};
-use phoenix_app::format::plural;
+use phoenix_app::flow::{
+    ItemStatus, QueueItem, confirm_question, queue_focus, success_headline, uninstalled_count,
+};
+use phoenix_app::format::format_size;
 use phoenix_core::inventory::InstalledProgram;
 
-use super::{Shell, card, modal};
+use super::{Shell, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
 impl Shell {
@@ -15,203 +17,220 @@ impl Shell {
         &self,
         programs: &[InstalledProgram],
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let title = format!(
-            "Desinstalar {}?",
-            plural(programs.len(), "programa", "programas")
-        );
-        modal(
-            card()
-                .w(px(500.))
-                .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
-                .child(div().text_sm().text_color(color(theme::MUTED)).child(
-                    "O desinstalador oficial de cada programa será executado, um por vez. \
-                     Depois, os restos encontrados serão listados para você escolher o que apagar.",
-                ))
-                .child(
-                    div()
-                        .id("confirm-list")
-                        .max_h(px(260.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(programs.iter().map(|program| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.))
-                                .bg(color(theme::ROW))
-                                .child(self.render_icon(program))
-                                .child(div().min_w_0().truncate().child(program.name.clone()))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_3()
-                        .child(
-                            Button::new("confirm-cancel")
-                                .outline()
-                                .label("Cancelar")
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                        )
-                        .child(
-                            Button::new("confirm-uninstall")
-                                .primary()
-                                .label("Desinstalar")
-                                .on_click(cx.listener(|this, _, _, cx| this.confirm_uninstall(cx))),
-                        ),
-                ),
-        )
+    ) -> Div {
+        let programs_view = match programs {
+            [program] => self.render_badge(program, false).into_any_element(),
+            _ => self.render_program_list(programs).into_any_element(),
+        };
+        dialog()
+            .child(div().flex_1())
+            .child(programs_view)
+            .child(div().flex_1())
+            .child(headline(confirm_question(programs.len())))
+            .child(hint(
+                "O desinstalador oficial de cada programa será executado, um por vez. \
+                 Depois, você escolhe quais restos apagar.",
+            ))
+            .child(buttons([
+                pill("confirm-cancel", "Cancelar", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                pill("confirm-uninstall", "Desinstalar", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_uninstall(cx))),
+            ]))
     }
 
-    pub(super) fn render_queue(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Screen::Queue(items) = self.flow.screen() else {
-            return div().into_any_element();
-        };
-        let complete = self.flow.queue_complete();
-        let title = if complete {
-            "Desinstalação concluída"
-        } else {
-            "Desinstalando"
-        };
+    /// Every selected program, including the ones the filters hide.
+    fn render_program_list(&self, programs: &[InstalledProgram]) -> impl IntoElement {
         div()
-            .flex_1()
-            .min_h_0()
+            .id("confirm-list")
+            .w_full()
+            .max_h(px(250.))
+            .overflow_y_scroll()
+            .p_2()
+            .rounded(px(10.))
+            .bg(color(theme::BACKGROUND))
             .flex()
             .flex_col()
-            .px_6()
-            .pb_6()
-            .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title))
-            .child(
+            .gap_1()
+            .children(programs.iter().map(|program| {
                 div()
-                    .id("queue")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .rounded(px(10.))
-                    .bg(color(theme::SURFACE))
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(
-                        items
-                            .iter()
-                            .enumerate()
-                            .map(|(index, item)| self.render_queue_item(index, item, cx)),
-                    ),
-            )
-            .child(div().flex().justify_end().children(complete.then(|| {
-                Button::new("queue-done")
-                    .primary()
-                    .large()
-                    .w(px(200.))
-                    .label("Concluir")
-                    .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx)))
-            })))
-            .into_any_element()
-    }
-
-    fn render_queue_item(&self, index: usize, item: &QueueItem, cx: &mut Context<Self>) -> Div {
-        let status_color = match &item.status {
-            ItemStatus::Removed { .. } => theme::ACCENT,
-            ItemStatus::NotConfirmed { .. } | ItemStatus::UninstallerMissing => theme::WARNING,
-            ItemStatus::Failed { .. } => theme::DANGER,
-            ItemStatus::Running => theme::FOREGROUND,
-            ItemStatus::Waiting | ItemStatus::OrphanToScan | ItemStatus::Ignored => theme::MUTED,
-        };
-        let actions = match &item.status {
-            ItemStatus::Running => vec![action(
-                "finish",
-                index,
-                "Já terminei",
-                cx.listener(|this, _, _, _| this.finish_current()),
-            )],
-            ItemStatus::NotConfirmed { .. } => vec![
-                action(
-                    "recheck",
-                    index,
-                    "Verificar novamente",
-                    cx.listener(move |this, _, _, cx| this.recheck(index, cx)),
-                ),
-                action(
-                    "ignore",
-                    index,
-                    "Ignorar",
-                    cx.listener(move |this, _, _, cx| this.ignore(index, cx)),
-                ),
-            ],
-            ItemStatus::UninstallerMissing => vec![
-                action(
-                    "scan",
-                    index,
-                    "Procurar restos",
-                    cx.listener(move |this, _, _, cx| this.scan_orphan(index, cx)),
-                ),
-                action(
-                    "ignore",
-                    index,
-                    "Ignorar",
-                    cx.listener(move |this, _, _, cx| this.ignore(index, cx)),
-                ),
-            ],
-            ItemStatus::Waiting
-            | ItemStatus::Removed { .. }
-            | ItemStatus::OrphanToScan
-            | ItemStatus::Failed { .. }
-            | ItemStatus::Ignored => Vec::new(),
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .px_4()
-            .py_3()
-            .rounded(px(6.))
-            .bg(color(theme::ROW))
-            .child(self.render_icon(&item.program))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().truncate().child(item.program.name.clone()))
+                    .items_center()
+                    .gap_4()
+                    .px_4()
+                    .py_2()
+                    .rounded(px(6.))
+                    .child(self.render_icon(program, 24.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(color(status_color))
-                            .children(
-                                (item.status == ItemStatus::Running)
-                                    .then(|| Icon::new(IconName::LoaderCircle).small()),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(program.name.clone()),
+                    )
+                    .child(
+                        div().text_sm().text_color(color(theme::MUTED)).child(
+                            program
+                                .size
+                                .map(|size| format_size(size.bytes))
+                                .unwrap_or_default(),
+                        ),
+                    )
+            }))
+    }
+
+    pub(super) fn render_queue(&self, items: &[QueueItem], cx: &mut Context<Self>) -> Div {
+        let Some(index) = queue_focus(items) else {
+            return self.render_queue_end(items, cx);
+        };
+        let item = &items[index];
+        let name = &item.program.name;
+        let (spinning, tone, title, detail, actions): (bool, u32, String, String, Vec<Button>) =
+            match &item.status {
+                ItemStatus::Waiting | ItemStatus::Running => (
+                    true,
+                    theme::ACCENT,
+                    format!("Desinstalando {name}"),
+                    "Se o desinstalador abrir uma janela, siga as instruções dela.".to_owned(),
+                    vec![
+                        pill(("finish", index), "Já terminei", false)
+                            .tooltip(
+                                "Use quando o desinstalador passou o trabalho para outro \
+                                 programa, como o Steam, e a fila não seguiu sozinha.",
                             )
-                            .child(item.status.label()),
+                            .on_click(cx.listener(|this, _, _, _| this.finish_current())),
+                    ],
+                ),
+                ItemStatus::NotConfirmed { .. } => (
+                    false,
+                    theme::WARNING,
+                    format!("{name} continua instalado"),
+                    format!(
+                        "{}. Se o desinstalador ainda estiver terminando, verifique de novo.",
+                        item.status.label()
                     ),
+                    vec![
+                        pill(("ignore", index), "Ignorar", false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.ignore(index, cx))),
+                        pill(("recheck", index), "Verificar novamente", true)
+                            .on_click(cx.listener(move |this, _, _, cx| this.recheck(index, cx))),
+                    ],
+                ),
+                ItemStatus::UninstallerMissing => (
+                    false,
+                    theme::WARNING,
+                    format!("O desinstalador de {name} não foi encontrado"),
+                    "Você pode procurar os restos dele mesmo assim.".to_owned(),
+                    vec![
+                        pill(("ignore", index), "Ignorar", false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.ignore(index, cx))),
+                        pill(("scan", index), "Procurar restos", true).on_click(
+                            cx.listener(move |this, _, _, cx| this.scan_orphan(index, cx)),
+                        ),
+                    ],
+                ),
+                // `queue_focus` never points at a settled item.
+                ItemStatus::Removed { .. }
+                | ItemStatus::OrphanToScan
+                | ItemStatus::Failed { .. }
+                | ItemStatus::Ignored => (
+                    false,
+                    status_tone(&item.status),
+                    name.clone(),
+                    item.status.label(),
+                    Vec::new(),
+                ),
+            };
+        dialog()
+            .child(div().flex_1())
+            .child(ring(
+                spinning.then_some(self.spin_turn),
+                tone,
+                self.render_badge(&item.program, true),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(headline(title))
+                    .child(hint(detail)),
             )
-            .child(div().flex().gap_2().children(actions))
+            .children((items.len() > 1).then(|| {
+                div()
+                    .text_xs()
+                    .text_color(color(theme::MUTED))
+                    .child(format!("Programa {} de {}", index + 1, items.len()))
+            }))
+            .child(div().flex_1())
+            .child(buttons(actions))
+    }
+
+    /// The queue settled with nothing to scan: no program left the registry.
+    fn render_queue_end(&self, items: &[QueueItem], cx: &mut Context<Self>) -> Div {
+        let uninstalled = uninstalled_count(items);
+        let (icon, tone) = if uninstalled == 0 {
+            (
+                Icon::empty().path("icons/triangle-alert.svg"),
+                theme::WARNING,
+            )
+        } else {
+            (Icon::new(IconName::Check), theme::ACCENT)
+        };
+        dialog()
+            .child(div().flex_1())
+            .child(mark(icon, tone))
+            .child(headline(success_headline(uninstalled)))
+            .child(self.render_statuses(items))
+            .child(div().flex_1())
+            .child(buttons([pill("queue-done", "OK", true)
+                .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx)))]))
+    }
+
+    /// How each program of the queue ended.
+    pub(super) fn render_statuses(&self, items: &[QueueItem]) -> impl IntoElement {
+        div()
+            .id("statuses")
+            .w_full()
+            .max_h(px(170.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(items.iter().map(|item| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .rounded(px(6.))
+                    .bg(color(theme::ROW))
+                    .child(self.render_icon(&item.program, 20.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(item.program.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(color(status_tone(&item.status)))
+                            .child(item.status.label()),
+                    )
+            }))
     }
 }
 
-fn action(
-    id: &'static str,
-    index: usize,
-    label: &'static str,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Button {
-    Button::new((id, index))
-        .outline()
-        .small()
-        .label(label)
-        .on_click(handler)
+pub(super) fn status_tone(status: &ItemStatus) -> u32 {
+    match status {
+        ItemStatus::Removed { .. } => theme::ACCENT,
+        ItemStatus::NotConfirmed { .. } | ItemStatus::UninstallerMissing => theme::WARNING,
+        ItemStatus::Failed { .. } => theme::DANGER,
+        ItemStatus::Running => theme::FOREGROUND,
+        ItemStatus::Waiting | ItemStatus::OrphanToScan | ItemStatus::Ignored => theme::MUTED,
+    }
 }

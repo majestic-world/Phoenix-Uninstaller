@@ -1,105 +1,222 @@
-//! The leftover review screen.
+//! The leftover review, its confirmation and the removal in progress.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::*;
-use phoenix_app::flow::{Review, confidence_label, kind_label, location_label, reason_label};
+use phoenix_app::flow::{
+    ItemStatus, Review, confidence_label, kind_label, leftovers_headline, location_label,
+    reason_label, success_headline, uninstalled_count,
+};
 use phoenix_app::format::{format_size, plural};
 use phoenix_core::leftovers::{Confidence, LeftoverKind};
 
-use super::{Shell, card, centered_message, modal};
+use super::{Shell, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
+/// Indentation of each level of the leftover tree.
+const INDENT: f32 = 26.;
+
 impl Shell {
-    /// `removing`: the selected items are being removed; the screen is read-only.
-    pub(super) fn render_review(
-        &self,
-        review: &Review,
-        removing: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let title = if review.scanning() {
-            "Procurando restos"
-        } else {
-            "Restos encontrados"
-        };
-        let body = if removing {
-            centered_message("Removendo os itens selecionados…")
-        } else if review.scanning() {
-            centered_message("Procurando pastas, chaves de registro e atalhos deixados para trás…")
-        } else if review.is_empty() {
-            centered_message("Nenhum resto encontrado.")
-        } else {
-            self.render_leftovers(review, cx).into_any_element()
-        };
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .px_6()
-            .pb_6()
-            .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title))
-            .child(render_results(review))
+    pub(super) fn render_review(&self, review: &Review, cx: &mut Context<Self>) -> Div {
+        let uninstalled = uninstalled_count(&review.results);
+        if review.scanning() {
+            return dialog()
+                .child(div().flex_1())
+                .child(ring(
+                    Some(self.spin_turn),
+                    theme::ACCENT,
+                    div()
+                        .text_color(color(theme::ACCENT))
+                        .child(Icon::new(IconName::Search).size(px(40.))),
+                ))
+                .child(headline("Procurando restos"))
+                .child(hint(
+                    "Pastas, chaves do registro e atalhos deixados para trás…",
+                ))
+                .child(div().flex_1());
+        }
+        if review.is_empty() {
+            return dialog()
+                .child(div().flex_1())
+                .child(mark(Icon::new(IconName::Check), theme::ACCENT))
+                .child(headline(success_headline(uninstalled)))
+                .child(hint("Nenhum resto foi encontrado."))
+                .children((review.results.len() > 1).then(|| self.render_statuses(&review.results)))
+                .child(div().flex_1())
+                .child(buttons([pill("review-done", "OK", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx)))]));
+        }
+        let partial = review.selected_count() > 0 && !review.all_selected();
+        dialog()
+            .items_start()
             .child(
                 div()
+                    .text_lg()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(leftovers_headline(uninstalled)),
+            )
+            .children(render_unfinished(review))
+            .child(
+                div()
+                    .id("leftovers")
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .p_3()
+                    .overflow_y_scroll()
+                    .p_2()
                     .rounded(px(10.))
-                    .bg(color(theme::SURFACE))
-                    .child(body),
+                    .bg(color(theme::BACKGROUND))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
+                    .child(self.render_tree(review, cx)),
             )
-            .child(self.render_review_footer(review, removing, cx))
+            .child(
+                div().w_full().flex().items_center().child(
+                    Checkbox::new("select-all")
+                        .label("Selecionar tudo")
+                        .checked(review.all_selected())
+                        .indeterminate(partial)
+                        .on_click(cx.listener(|this, _: &bool, _, cx| {
+                            if let Some(review) = this.flow.review_mut() {
+                                review.select_all();
+                            }
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                div().w_full().flex().justify_center().child(buttons([
+                    pill("review-close", "Fechar", false)
+                        .tooltip("Volta à lista sem remover nada")
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx))),
+                    pill("remove", &review.remove_label(), true)
+                        .disabled(!review.can_remove())
+                        .on_click(cx.listener(|this, _, _, cx| this.request_removal(cx))),
+                ])),
+            )
     }
 
-    fn render_leftovers(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut groups = Vec::new();
-        for group in review.groups() {
-            let mut sections = Vec::new();
-            for (kind, items) in group.sections {
-                let mut rows = Vec::with_capacity(items.len());
-                for &index in &items {
-                    rows.push(self.render_leftover(review, index, cx));
-                }
-                sections.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(color(theme::MUTED))
-                                .child(format!("{} ({})", kind_label(kind), items.len())),
-                        )
-                        .children(rows),
-                );
+    /// Program → kind → item, every node collapsible and with its own checkbox.
+    fn render_tree(&self, review: &Review, cx: &mut Context<Self>) -> Div {
+        let mut rows = Vec::new();
+        for (group_index, group) in review.groups().into_iter().enumerate() {
+            let indices: Vec<usize> = group
+                .sections
+                .iter()
+                .flat_map(|(_, items)| items.iter().copied())
+                .collect();
+            let group_open = !self.collapsed.contains(&(group_index, None));
+            rows.push(self.render_node(
+                review,
+                (group_index, None),
+                SharedString::from(group.program),
+                None,
+                indices,
+                cx,
+            ));
+            if !group_open {
+                continue;
             }
-            groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(group.program),
-                    )
-                    .children(sections),
-            );
+            for (kind, items) in group.sections {
+                let open = !self.collapsed.contains(&(group_index, Some(kind)));
+                rows.push(self.render_node(
+                    review,
+                    (group_index, Some(kind)),
+                    SharedString::from(kind_label(kind)),
+                    Some(kind),
+                    items.clone(),
+                    cx,
+                ));
+                if open {
+                    rows.extend(
+                        items
+                            .iter()
+                            .map(|&index| self.render_leftover(review, index, cx)),
+                    );
+                }
+            }
         }
-        div()
-            .id("leftovers")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .children(groups)
+        div().flex().flex_col().children(rows)
+    }
+
+    /// A program or one of its sections: chevron, checkbox, title and totals.
+    fn render_node(
+        &self,
+        review: &Review,
+        key: (usize, Option<LeftoverKind>),
+        title: SharedString,
+        kind: Option<LeftoverKind>,
+        indices: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let open = !self.collapsed.contains(&key);
+        let selected = review.selected_in(&indices);
+        let all = selected == indices.len();
+        let bytes: u64 = indices
+            .iter()
+            .filter_map(|&index| review.leftover(index).size)
+            .sum();
+        let totals = match bytes {
+            0 => plural(indices.len(), "item", "itens"),
+            bytes => format!(
+                "{}, {}",
+                plural(indices.len(), "item", "itens"),
+                format_size(bytes)
+            ),
+        };
+        let id = SharedString::from(format!("node-{}-{kind:?}", key.0));
+        let toggle_open = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if !this.collapsed.remove(&key) {
+                this.collapsed.insert(key);
+            }
+            cx.notify();
+        });
+        let toggle_items = cx.listener(move |this, _: &bool, _, cx| {
+            cx.stop_propagation();
+            if let Some(review) = this.flow.review_mut() {
+                review.toggle_group(&indices);
+            }
+            cx.notify();
+        });
+        tree_row(id.clone(), if kind.is_some() { 1. } else { 0. }, 36.)
+            .cursor_pointer()
+            .on_click(toggle_open)
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_none()
+                    .text_color(color(theme::MUTED))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .small(),
+                    ),
+            )
+            .child(
+                Checkbox::new(SharedString::from(format!("{id}-check")))
+                    .checked(all)
+                    .indeterminate(selected > 0 && !all)
+                    .on_click(toggle_items),
+            )
+            .children(kind.map(kind_icon))
+            .child(
+                div()
+                    .font_weight(if kind.is_none() {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(color(theme::MUTED))
+                    .child(format!("({totals})")),
+            )
     }
 
     fn render_leftover(
@@ -116,53 +233,42 @@ impl Shell {
             cx.notify();
         });
         let check = cx.listener(move |this, _: &bool, _, cx| {
+            // The row handles clicks too; keep one toggle per click.
             cx.stop_propagation();
             if let Some(review) = this.flow.review_mut() {
                 review.toggle(index);
             }
             cx.notify();
         });
-        let icon = match leftover.kind {
-            LeftoverKind::Folder => IconName::Folder,
-            LeftoverKind::File => IconName::File,
-            LeftoverKind::RegistryKey => IconName::Settings,
-            LeftoverKind::Shortcut => IconName::ExternalLink,
-        };
-        let confidence_color = match leftover.confidence {
+        let confidence_tone = match leftover.confidence {
             Confidence::High => theme::ACCENT,
             Confidence::Medium => theme::WARNING,
             Confidence::Low => theme::MUTED,
         };
-        div()
-            .id(("leftover", index))
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_2()
-            .rounded(px(6.))
-            .bg(color(theme::ROW))
-            .hover(|style| style.bg(color(theme::ROW_HOVER)))
+        tree_row(SharedString::from(format!("leftover-{index}")), 2., 46.)
             .on_click(toggle)
+            .child(div().w(px(16.)).flex_none())
             .child(
                 Checkbox::new(("leftover-check", index))
                     .checked(review.is_selected(index))
                     .on_click(check),
             )
-            .child(
-                div()
-                    .text_color(color(theme::MUTED))
-                    .child(Icon::new(icon).small()),
-            )
+            .child(kind_icon(leftover.kind))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().child(location_label(&leftover.location)))
                     .child(
                         div()
+                            .truncate()
+                            .text_sm()
+                            .child(location_label(&leftover.location)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
                             .text_xs()
                             .text_color(color(theme::MUTED))
                             .child(reason_label(leftover.reason)),
@@ -170,148 +276,148 @@ impl Shell {
             )
             .child(
                 div()
-                    .w(px(60.))
+                    .w(px(54.))
+                    .flex_none()
                     .flex()
                     .justify_center()
-                    .px_2()
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(color(confidence_color))
+                    .border_color(color(confidence_tone))
                     .text_xs()
-                    .text_color(color(confidence_color))
+                    .text_color(color(confidence_tone))
                     .child(confidence_label(leftover.confidence)),
             )
             .child(
                 div()
-                    .w(px(90.))
+                    .w(px(76.))
+                    .flex_none()
                     .flex()
                     .justify_end()
-                    .text_sm()
+                    .text_xs()
                     .text_color(color(theme::MUTED))
                     .child(leftover.size.map(format_size).unwrap_or_default()),
             )
     }
 
-    fn render_review_footer(
-        &self,
-        review: &Review,
-        removing: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let ready = !review.scanning() && !removing;
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .children((ready && !review.is_empty()).then(|| {
-                Button::new("select-all")
-                    .outline()
-                    .label(if review.all_selected() {
-                        "Limpar seleção"
-                    } else {
-                        "Selecionar tudo"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(review) = this.flow.review_mut() {
-                            review.select_all();
-                        }
-                        cx.notify();
-                    }))
-            }))
-            .child(div().flex_1())
-            .child(
-                Button::new("review-done")
-                    .outline()
-                    .large()
-                    .label("Concluir")
-                    .disabled(!ready)
-                    .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx))),
-            )
-            .children((ready && !review.is_empty()).then(|| {
-                Button::new("remove")
-                    .primary()
-                    .large()
-                    .label(review.remove_label())
-                    .disabled(!review.can_remove())
-                    .on_click(cx.listener(|this, _, _, cx| this.request_removal(cx)))
-            }))
-    }
-}
-
-impl Shell {
-    pub(super) fn render_confirm_removal(
-        &self,
-        review: &Review,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let count = review.selected_count();
-        let title = format!("Remover {}?", plural(count, "item", "itens"));
+    pub(super) fn render_confirm_removal(&self, review: &Review, cx: &mut Context<Self>) -> Div {
         let mut indices: Vec<usize> = (0..review.len())
             .filter(|&index| review.is_selected(index))
             .collect();
         indices.sort_unstable();
-        modal(
-            card()
-                .w(px(620.))
-                .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
-                .child(div().text_sm().text_color(color(theme::MUTED)).child(
-                    "Arquivos e pastas vão para a Lixeira. Chaves do registro são salvas em um \
-                     arquivo .reg antes de serem apagadas. Cada item é verificado de novo antes da remoção.",
-                ))
-                .child(
-                    div()
-                        .id("confirm-removal-list")
-                        .max_h(px(260.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(indices.into_iter().map(|index| {
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.))
-                                .bg(color(theme::ROW))
-                                .text_sm()
-                                .truncate()
-                                .child(location_label(&review.leftover(index).location))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_3()
-                        .child(
-                            Button::new("removal-cancel")
-                                .outline()
-                                .label("Cancelar")
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                        )
-                        .child(
-                            Button::new("removal-confirm")
-                                .primary()
-                                .label("Remover")
-                                .on_click(cx.listener(|this, _, _, cx| this.confirm_removal(cx))),
-                        ),
-                ),
-        )
+        dialog()
+            .child(mark(Icon::empty().path("icons/trash.svg"), theme::ACCENT))
+            .child(headline(format!(
+                "Remover {}?",
+                plural(review.selected_count(), "item", "itens")
+            )))
+            .child(hint(
+                "Arquivos e pastas vão para a Lixeira. Chaves do registro são salvas em um arquivo \
+                 .reg antes de serem apagadas. Cada item é verificado de novo antes da remoção.",
+            ))
+            .child(
+                div()
+                    .id("confirm-removal-list")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded(px(10.))
+                    .bg(color(theme::BACKGROUND))
+                    .flex()
+                    .flex_col()
+                    .children(indices.into_iter().map(|index| {
+                        let leftover = review.leftover(index);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_1p5()
+                            .child(kind_icon(leftover.kind))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(location_label(&leftover.location)),
+                            )
+                    })),
+            )
+            .child(buttons([
+                pill("removal-cancel", "Cancelar", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                pill("removal-confirm", "Remover", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_removal(cx))),
+            ]))
+    }
+
+    pub(super) fn render_removing(&self, review: &Review) -> Div {
+        dialog()
+            .child(div().flex_1())
+            .child(ring(
+                Some(self.spin_turn),
+                theme::ACCENT,
+                div()
+                    .text_color(color(theme::ACCENT))
+                    .child(Icon::empty().path("icons/trash.svg").size(px(40.))),
+            ))
+            .child(headline("Removendo restos"))
+            .child(hint(plural(
+                review.selected_count(),
+                "item selecionado",
+                "itens selecionados",
+            )))
+            .child(div().flex_1())
     }
 }
 
-/// One line per program of the queue with how it ended.
-fn render_results(review: &Review) -> impl IntoElement {
+/// Programs of the queue that did not leave the registry, in one muted line each.
+fn render_unfinished(review: &Review) -> Option<Div> {
+    let lines: Vec<String> = review
+        .results
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.status,
+                ItemStatus::Removed { .. } | ItemStatus::OrphanToScan
+            )
+        })
+        .map(|item| format!("{}: {}", item.program.name, item.status.label()))
+        .collect();
+    (!lines.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_col()
+            .text_sm()
+            .text_color(color(theme::WARNING))
+            .children(lines.into_iter().map(|line| div().child(line)))
+    })
+}
+
+fn tree_row(id: SharedString, depth: f32, height: f32) -> Stateful<Div> {
     div()
+        .id(id)
         .flex()
-        .flex_wrap()
-        .gap_2()
-        .children(review.results.iter().map(|item| {
-            div()
-                .px_3()
-                .py_1()
-                .rounded(px(6.))
-                .bg(color(theme::SURFACE))
-                .text_sm()
-                .child(format!("{} · {}", item.program.name, item.status.label()))
-        }))
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .h(px(height))
+        .pl(px(8. + depth * INDENT))
+        .pr_3()
+        .rounded(px(6.))
+        .hover(|style| style.bg(color(theme::ROW)))
+}
+
+fn kind_icon(kind: LeftoverKind) -> impl IntoElement {
+    let icon = match kind {
+        LeftoverKind::Folder => IconName::Folder,
+        LeftoverKind::File => IconName::File,
+        LeftoverKind::RegistryKey => IconName::Settings,
+        LeftoverKind::Shortcut => IconName::ExternalLink,
+    };
+    div()
+        .flex_none()
+        .text_color(color(theme::MUTED))
+        .child(Icon::new(icon).small())
 }

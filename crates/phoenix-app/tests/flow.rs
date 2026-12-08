@@ -1,4 +1,7 @@
-use phoenix_app::flow::{Flow, ItemStatus, Review, Screen};
+use phoenix_app::flow::{
+    Flow, ItemStatus, Review, Screen, confirm_question, leftovers_headline, queue_focus,
+    report_headline, success_headline, uninstalled_count,
+};
 use phoenix_core::env::{Hive, RegistryLocation, RegistryView};
 use phoenix_core::inventory::{InstalledProgram, ProgramId, UninstallCommand};
 use phoenix_core::uninstall::{ProgramSnapshot, UninstallOutcome};
@@ -236,6 +239,75 @@ fn statuses_have_pt_br_labels() {
     assert_eq!(ItemStatus::Ignored.label(), "Ignorado");
 }
 
+#[test]
+fn the_dialog_follows_the_running_item_then_the_one_awaiting_a_decision() {
+    let mut flow = queue(&["A", "B", "C"]);
+    let focus = |flow: &Flow| match flow.screen() {
+        Screen::Queue(items) => queue_focus(items),
+        other => panic!("not on the queue screen: {other:?}"),
+    };
+    assert_eq!(focus(&flow), Some(0), "the next item before it starts");
+
+    run_next(
+        &mut flow,
+        UninstallOutcome::NotConfirmed { exit_code: None },
+    );
+    flow.start_next();
+    assert_eq!(focus(&flow), Some(1), "the running item comes first");
+
+    flow.record(
+        1,
+        snapshot(&program("B")),
+        UninstallOutcome::UninstallerMissing,
+    );
+    assert_eq!(focus(&flow), Some(0), "then the first decision");
+
+    flow.ignore(0);
+    flow.ignore(1);
+    run_next(
+        &mut flow,
+        UninstallOutcome::Removed {
+            reboot_required: false,
+        },
+    );
+    assert_eq!(focus(&flow), None, "nothing left once settled");
+}
+
+#[test]
+fn headlines_are_inflected_by_quantity() {
+    assert_eq!(success_headline(0), "Nenhum programa foi desinstalado");
+    assert_eq!(
+        success_headline(1),
+        "Você desinstalou com sucesso 1 programa"
+    );
+    assert_eq!(
+        success_headline(2),
+        "Você desinstalou com sucesso 2 programas"
+    );
+    assert_eq!(
+        confirm_question(1),
+        "Deseja realmente desinstalar o programa selecionado?"
+    );
+    assert_eq!(
+        confirm_question(3),
+        "Deseja realmente desinstalar os 3 programas selecionados?"
+    );
+    assert_eq!(report_headline(0), "Limpeza concluída");
+    assert_eq!(
+        report_headline(2),
+        "Você desinstalou com sucesso 2 programas"
+    );
+    assert_eq!(leftovers_headline(0), "Restos encontrados");
+    assert_eq!(
+        leftovers_headline(1),
+        "1 programa desinstalado, mas ainda restam estes itens:"
+    );
+    assert_eq!(
+        leftovers_headline(3),
+        "3 programas desinstalados, mas ainda restam estes itens:"
+    );
+}
+
 mod review {
     use super::*;
     use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
@@ -385,6 +457,37 @@ mod review {
     }
 
     #[test]
+    fn a_group_checkbox_selects_its_items_or_clears_them_when_all_are_selected() {
+        let mut flow = finished_queue();
+        flow.begin_scan();
+        flow.scan_finished(vec![
+            leftover("A", LeftoverKind::Folder, r"C:\a1"),
+            leftover("A", LeftoverKind::Folder, r"C:\a2"),
+            leftover("D", LeftoverKind::Shortcut, r"C:\d.lnk"),
+        ]);
+
+        let review = flow.review_mut().unwrap();
+        review.toggle(0);
+        assert_eq!(review.selected_in(&[0, 1]), 1);
+        review.toggle_group(&[0, 1]);
+        assert_eq!(
+            review.selected_in(&[0, 1]),
+            2,
+            "a partial group gets completed"
+        );
+        assert!(!review.is_selected(2), "other groups are untouched");
+        review.toggle_group(&[0, 1]);
+        assert_eq!(review.selected_count(), 0, "a full group gets cleared");
+    }
+
+    #[test]
+    fn counts_only_the_programs_the_registry_confirmed_removed() {
+        let mut flow = finished_queue();
+        flow.begin_scan();
+        assert_eq!(uninstalled_count(&review(&flow).results), 2);
+    }
+
+    #[test]
     fn an_empty_scan_can_be_finished() {
         let mut flow = finished_queue();
         flow.begin_scan();
@@ -398,7 +501,7 @@ mod review {
 
 mod removal {
     use super::*;
-    use phoenix_app::flow::{report_summary, result_label};
+    use phoenix_app::flow::{RemovalTotals, removal_totals, report_summary, result_label};
     use phoenix_core::guard::Refusal;
     use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
     use phoenix_core::removal::{RemovalReport, RemovalResult};
@@ -471,10 +574,54 @@ mod removal {
             items: vec![(selected[0].clone(), RemovalResult::Removed)],
             backup_folder: None,
         });
-        assert!(matches!(flow.screen(), Screen::Report(_)));
+        let Screen::Report(report) = flow.screen() else {
+            panic!("not on the report")
+        };
+        assert_eq!(
+            uninstalled_count(&report.results),
+            1,
+            "the queue reaches the report"
+        );
+        assert_eq!(report.removal.items.len(), 1);
 
         flow.finish();
         assert!(matches!(flow.screen(), Screen::Programs));
+    }
+
+    #[test]
+    fn totals_count_removed_keys_and_paths_with_their_size() {
+        let folder = Leftover {
+            size: Some(300),
+            ..leftover(r"C:\a")
+        };
+        let key = Leftover {
+            kind: LeftoverKind::RegistryKey,
+            location: Location::Registry(RegistryLocation::new(
+                Hive::CurrentUser,
+                RegistryView::Native,
+                r"Software\A",
+            )),
+            size: None,
+            ..leftover(r"C:\a")
+        };
+        let report = RemovalReport {
+            items: vec![
+                (folder.clone(), RemovalResult::Removed),
+                (folder.clone(), RemovalResult::Failed("em uso".into())),
+                (key.clone(), RemovalResult::Removed),
+                (key, RemovalResult::AlreadyGone),
+            ],
+            backup_folder: None,
+        };
+
+        assert_eq!(
+            removal_totals(&report),
+            RemovalTotals {
+                registry_keys: 1,
+                paths: 1,
+                bytes: 300
+            }
+        );
     }
 
     #[test]
@@ -499,6 +646,14 @@ mod removal {
                 "1 item recusado pela proteção",
                 "1 item falhou"
             ]
+        );
+        assert_eq!(
+            removal_totals(&report),
+            RemovalTotals {
+                registry_keys: 0,
+                paths: 2,
+                bytes: 0
+            }
         );
         assert_eq!(
             result_label(&RemovalResult::Refused(Refusal::OtherProgram)),

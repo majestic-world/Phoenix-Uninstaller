@@ -7,18 +7,21 @@ mod review;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable, TitleBar};
 use gpui_kit::*;
-use phoenix_app::flow::{Flow, Screen};
+use phoenix_app::flow::{Flow, ItemStatus, Screen, queue_focus};
+use phoenix_app::format::format_size;
 use phoenix_app::model::ProgramList;
 use phoenix_core::date::Date;
 use phoenix_core::env::Environment;
 use phoenix_core::inventory::{
     IconImage, IconSource, InstalledProgram, compute_size, is_registered, load_icon, load_programs,
 };
-use phoenix_core::leftovers::scan_leftovers;
+use phoenix_core::leftovers::{LeftoverKind, scan_leftovers};
 use phoenix_core::removal::remove_leftovers;
 use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, uninstall};
 
@@ -26,6 +29,12 @@ use crate::theme::{self, color};
 
 /// Icons are extracted larger than drawn so they stay crisp on scaled displays.
 const ICON_PIXELS: u32 = 48;
+
+/// Diameter of the progress ring; `RING_ARC` is drawn for this size.
+const RING: f32 = 184.;
+/// One turn of the progress ring's arc.
+const RING_TURN: Duration = Duration::from_millis(1400);
+const RING_ARC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 184" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"><path d="M92 2 A90 90 0 0 1 182 92"/></svg>"#;
 
 pub struct Shell {
     env: Option<Arc<Environment>>,
@@ -39,6 +48,13 @@ pub struct Shell {
     finish: FinishSignal,
     /// Icon and size loading for the current inventory; dropping it cancels the work.
     background: Option<Task<()>>,
+    /// Collapsed nodes of the leftover tree: a program group alone, or one of its sections.
+    collapsed: HashSet<(usize, Option<LeftoverKind>)>,
+    /// Whether the report lists every removed item.
+    show_details: bool,
+    /// The ring's arc turns from here, in fractions of a turn (`spin_turn`).
+    spin_epoch: Instant,
+    spin_turn: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,6 +80,10 @@ impl Shell {
             icons: HashMap::new(),
             finish: FinishSignal::new(),
             background: None,
+            collapsed: HashSet::new(),
+            show_details: false,
+            spin_epoch: Instant::now(),
+            spin_turn: 0.,
             _subscriptions: vec![subscription],
         };
         shell.reload(cx);
@@ -165,6 +185,8 @@ impl Shell {
     fn confirm_uninstall(&mut self, cx: &mut Context<Self>) {
         self.flow.confirm_uninstall();
         self.list.clear_selection();
+        self.collapsed.clear();
+        self.show_details = false;
         self.run_next(cx);
         cx.notify();
     }
@@ -283,12 +305,27 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether a dialog with a running ring is open.
+    fn spinning(&self) -> bool {
+        match self.flow.screen() {
+            Screen::Queue(items) => queue_focus(items).is_some_and(|index| {
+                matches!(
+                    items[index].status,
+                    ItemStatus::Running | ItemStatus::Waiting
+                )
+            }),
+            Screen::Review(review) => review.scanning(),
+            Screen::Removing(_) => true,
+            Screen::Programs
+            | Screen::ConfirmUninstall(_)
+            | Screen::ConfirmRemoval(_)
+            | Screen::Report(_) => false,
+        }
+    }
+
     /// The search box only shows on the programs screen, where it applies.
     fn render_title_bar(&self) -> impl IntoElement {
-        let searchable = matches!(
-            self.flow.screen(),
-            Screen::Programs | Screen::ConfirmUninstall(_)
-        );
+        let searchable = matches!(self.flow.screen(), Screen::Programs);
         TitleBar::new().child(
             div()
                 .flex_1()
@@ -308,7 +345,7 @@ impl Shell {
                         .flex()
                         .justify_center()
                         .children(searchable.then(|| {
-                            div().w(px(380.)).child(
+                            div().w(px(420.)).child(
                                 Input::new(&self.search)
                                     .small()
                                     .cleanable(true)
@@ -320,7 +357,7 @@ impl Shell {
         )
     }
 
-    fn render_icon(&self, program: &InstalledProgram) -> AnyElement {
+    fn render_icon(&self, program: &InstalledProgram, size: f32) -> AnyElement {
         let image = program
             .icon
             .as_ref()
@@ -328,52 +365,87 @@ impl Shell {
             .cloned()
             .flatten();
         match image {
-            Some(image) => img(image).size(px(24.)).flex_none().into_any_element(),
+            Some(image) => img(image).size(px(size)).flex_none().into_any_element(),
             None => div()
-                .size(px(24.))
+                .size(px(size))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_color(color(theme::MUTED))
-                .child(Icon::new(IconName::File))
+                .child(Icon::new(IconName::File).size(px(size * 0.7)))
                 .into_any_element(),
         }
+    }
+
+    /// Icon, name and size of a program, stacked; the center of the dialogs.
+    /// Inside the ring the name gets two short lines; elsewhere one long line.
+    fn render_badge(&self, program: &InstalledProgram, in_ring: bool) -> Div {
+        let name = div()
+            .mt_1()
+            .w_full()
+            .text_center()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(program.name.clone());
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .max_w(px(if in_ring { RING - 40. } else { 480. }))
+            .child(self.render_icon(program, if in_ring { 40. } else { 48. }))
+            .child(if in_ring {
+                name.text_sm().line_clamp(2)
+            } else {
+                name.truncate()
+            })
+            .children(program.size.map(|size| {
+                div()
+                    .text_sm()
+                    .text_color(color(theme::MUTED))
+                    .child(format_size(size.bytes))
+            }))
     }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.flow.screen() {
-            Screen::Programs | Screen::ConfirmUninstall(_) => {
-                self.render_programs(cx).into_any_element()
-            }
-            Screen::Queue(_) => self.render_queue(cx).into_any_element(),
-            Screen::Review(review) | Screen::ConfirmRemoval(review) => {
-                self.render_review(review, false, cx).into_any_element()
-            }
-            Screen::Removing(review) => self.render_review(review, true, cx).into_any_element(),
-            Screen::Report(report) => self.render_report(report, cx).into_any_element(),
-        };
-        let overlay = match self.flow.screen() {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The ring is the only sign that a long uninstaller is still being
+        // watched, so it keeps turning even when Windows animations are off
+        // (GPUI's `with_animation` freezes then).
+        if self.spinning() {
+            let elapsed = self.spin_epoch.elapsed().as_secs_f32();
+            self.spin_turn = elapsed / RING_TURN.as_secs_f32() % 1.;
+            window.request_animation_frame();
+        }
+        let dialog = match self.flow.screen() {
+            Screen::Programs => None,
             Screen::ConfirmUninstall(programs) => Some(self.render_confirm_uninstall(programs, cx)),
+            Screen::Queue(items) => Some(self.render_queue(items, cx)),
+            Screen::Review(review) => Some(self.render_review(review, cx)),
             Screen::ConfirmRemoval(review) => Some(self.render_confirm_removal(review, cx)),
-            Screen::Programs
-            | Screen::Queue(_)
-            | Screen::Review(_)
-            | Screen::Removing(_)
-            | Screen::Report(_) => None,
+            Screen::Removing(review) => Some(self.render_removing(review)),
+            Screen::Report(report) => Some(self.render_report(report, cx)),
         };
         div()
-            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(color(theme::BACKGROUND))
             .text_color(color(theme::FOREGROUND))
             .child(self.render_title_bar())
-            .child(content)
-            .children(overlay)
+            .child(
+                // The flow opens dialogs over the programs, below the title bar,
+                // so the window can still be moved and minimized meanwhile.
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_programs(cx))
+                    .children(dialog.map(modal)),
+            )
     }
 }
 
@@ -393,8 +465,8 @@ pub(super) fn centered_message(text: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
-/// A dimmed layer over the window with a centered card; blocks clicks below it.
-pub(super) fn modal(card: impl IntoElement) -> AnyElement {
+/// A dimmed layer with a centered dialog; blocks clicks below it.
+fn modal(dialog: Div) -> AnyElement {
     div()
         .id("modal")
         .absolute()
@@ -403,20 +475,118 @@ pub(super) fn modal(card: impl IntoElement) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::hsla(0., 0., 0., 0.6))
-        .child(card)
+        .bg(gpui_kit::hsla(0., 0., 0., 0.65))
+        .child(dialog)
         .into_any_element()
 }
 
-/// A dialog card.
-pub(super) fn card() -> Div {
+/// Every step of the flow uses the same dialog frame, so moving from one step
+/// to the next only changes its content.
+pub(super) fn dialog() -> Div {
     div()
-        .p_6()
-        .rounded(px(12.))
-        .bg(color(theme::SURFACE))
+        .w(px(840.))
+        .h(px(560.))
+        .px_10()
+        .py_8()
+        .rounded(px(14.))
+        .bg(color(theme::DIALOG))
         .border_1()
         .border_color(color(theme::BORDER))
+        .shadow_lg()
         .flex()
         .flex_col()
-        .gap_4()
+        .items_center()
+        .gap_5()
+}
+
+/// The dialog's title line.
+pub(super) fn headline(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_lg()
+        .text_center()
+        .font_weight(FontWeight::MEDIUM)
+        .child(text.into())
+}
+
+/// A muted line below a headline.
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
+    div()
+        .max_w(px(560.))
+        .text_sm()
+        .text_center()
+        .text_color(color(theme::MUTED))
+        .child(text.into())
+}
+
+/// Centered row of pill buttons at the bottom of a dialog.
+pub(super) fn buttons(children: impl IntoIterator<Item = Button>) -> Div {
+    div()
+        .flex()
+        .justify_center()
+        .gap_5()
+        .pt_2()
+        .children(children)
+}
+
+/// A pill button; `primary` is the step's main action.
+pub(super) fn pill(id: impl Into<ElementId>, label: &str, primary: bool) -> Button {
+    let button = Button::new(id)
+        .large()
+        .rounded_full()
+        .min_w(px(180.))
+        .px_8()
+        .label(label.to_owned());
+    if primary {
+        button.primary()
+    } else {
+        button.secondary()
+    }
+}
+
+/// A circle around `content`. With `turn` an arc in `tone` runs around it at
+/// that fraction of a turn; without, the whole circle takes `tone`.
+pub(super) fn ring(turn: Option<f32>, tone: u32, content: impl IntoElement) -> Div {
+    let track = div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .border_4()
+        .border_color(color(if turn.is_some() {
+            theme::RING_TRACK
+        } else {
+            tone
+        }));
+    div()
+        .relative()
+        .flex_none()
+        .size(px(RING))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(track)
+        .children(turn.map(|turn| {
+            div().absolute().inset_0().child(
+                Icon::empty()
+                    .data(RING_ARC)
+                    .size(px(RING))
+                    .text_color(color(tone))
+                    .rotate(percentage(turn)),
+            )
+        }))
+        .child(content)
+}
+
+/// A small circled icon that opens a final or decision dialog.
+pub(super) fn mark(icon: impl Into<Icon>, tone: u32) -> Div {
+    div()
+        .flex_none()
+        .size(px(76.))
+        .rounded_full()
+        .border_2()
+        .border_color(color(tone))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(color(tone))
+        .child(icon.into().size(px(34.)))
 }

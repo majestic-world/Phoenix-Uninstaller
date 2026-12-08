@@ -11,6 +11,12 @@ pub const SURFACE: u32 = 0x1d2023;
 pub const ROW: u32 = 0x23272b;
 pub const ROW_HOVER: u32 = 0x2a2f34;
 pub const BORDER: u32 = 0x2e3338;
+/// Dialogs sit over the dimmed programs screen.
+pub const DIALOG: u32 = 0x181a1d;
+/// The idle part of the progress ring.
+pub const RING_TRACK: u32 = 0x2c3136;
+pub const NEUTRAL_BUTTON: u32 = 0x353b41;
+pub const NEUTRAL_BUTTON_HOVER: u32 = 0x40474e;
 pub const FOREGROUND: u32 = 0xe6e8ea;
 pub const MUTED: u32 = 0x9aa1a8;
 pub const DANGER: u32 = 0xe5534b;
@@ -37,6 +43,10 @@ pub fn apply(cx: &mut App) {
         c.button_primary_hover = color(ACCENT_HOVER);
         c.button_primary_active = color(ACCENT_ACTIVE);
         c.button_primary_foreground = color(0x0d1a12);
+        c.button_secondary = color(NEUTRAL_BUTTON);
+        c.button_secondary_hover = color(NEUTRAL_BUTTON_HOVER);
+        c.button_secondary_active = color(BORDER);
+        c.button_secondary_foreground = color(FOREGROUND);
         c.ring = color(ACCENT);
         c.accent = color(ROW_HOVER);
         c.accent_foreground = color(FOREGROUND);

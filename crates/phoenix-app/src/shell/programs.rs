@@ -14,7 +14,7 @@ use phoenix_core::inventory::InstalledProgram;
 use super::{Shell, centered_message};
 use crate::theme::{self, color};
 
-const ROW_HEIGHT: f32 = 50.;
+const ROW_HEIGHT: f32 = 60.;
 
 impl Shell {
     pub(super) fn render_programs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -23,14 +23,15 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .px_6()
-            .pb_6()
-            .gap_4()
+            .px_8()
+            .pt_5()
+            .pb_8()
+            .gap_6()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_6()
+                    .gap_10()
                     .child(
                         div()
                             .text_2xl()
@@ -44,9 +45,9 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap_4()
-                    .p_3()
-                    .rounded(px(10.))
+                    .gap_6()
+                    .p_4()
+                    .rounded(px(12.))
                     .bg(color(theme::SURFACE))
                     .child(div().flex_1().min_w_0().child(self.render_list(cx)))
                     .child(self.render_side_panel(cx)),
@@ -58,7 +59,7 @@ impl Shell {
         div()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_4()
             .child(filter_menu(
                 "size-filter",
                 "Tamanho",
@@ -139,15 +140,15 @@ impl Shell {
                 this.request_uninstall(vec![program.clone()], cx);
             })
         };
-        div().h(px(ROW_HEIGHT)).w_full().pb(px(4.)).child(
+        div().h(px(ROW_HEIGHT)).w_full().pb(px(6.)).child(
             div()
                 .id(SharedString::from(format!("row-{id}")))
                 .size_full()
                 .flex()
                 .items_center()
-                .gap_4()
-                .px_4()
-                .rounded(px(6.))
+                .gap_5()
+                .px_5()
+                .rounded(px(8.))
                 .bg(color(theme::ROW))
                 .hover(|style| style.bg(color(theme::ROW_HOVER)))
                 .on_click(toggle)
@@ -156,7 +157,7 @@ impl Shell {
                         .checked(selected)
                         .on_click(check),
                 )
-                .child(self.render_icon(program))
+                .child(self.render_icon(program, 28.))
                 .child(
                     div()
                         .flex_1()
@@ -186,13 +187,14 @@ impl Shell {
 
     fn render_side_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(280.))
+            .w(px(300.))
             .flex_none()
             .flex()
             .flex_col()
             .items_center()
-            .gap_5()
+            .gap_6()
             .pt_10()
+            .pb_2()
             .child(
                 div()
                     .size(px(72.))
@@ -219,7 +221,8 @@ impl Shell {
                 Button::new("uninstall")
                     .primary()
                     .large()
-                    .w(px(200.))
+                    .rounded_full()
+                    .w(px(220.))
                     .label(self.list.uninstall_label())
                     .disabled(!self.list.can_uninstall())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -232,15 +235,17 @@ impl Shell {
     fn render_recent(&self) -> impl IntoElement {
         div()
             .w_full()
-            .p_4()
+            .px_5()
+            .py_4()
             .rounded(px(10.))
-            .bg(color(theme::SURFACE))
+            .bg(color(theme::ROW))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .text_center()
+                    .pb_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Instalado recentemente"),
             )
@@ -273,8 +278,8 @@ fn filter_menu<T: Copy + PartialEq + 'static>(
 ) -> impl IntoElement {
     Button::new(id)
         .outline()
-        .small()
         .rounded_full()
+        .px_4()
         .label(format!("{title}: {}", label(current)))
         .icon(IconName::ChevronDown)
         .dropdown_menu(move |menu: PopupMenu, _, _| {
@@ -296,7 +301,7 @@ fn filter_menu<T: Copy + PartialEq + 'static>(
 
 fn value_cell(text: String) -> Div {
     div()
-        .w(px(100.))
+        .w(px(110.))
         .flex()
         .justify_end()
         .text_color(color(theme::MUTED))
