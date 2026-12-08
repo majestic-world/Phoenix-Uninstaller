@@ -16,7 +16,7 @@
 | Ticket | Status | Commit | Evidência |
 |---|---|---|---|
 | 01 | implemented | (ver commit) | build, clippy, fmt, janela capturada |
-| 02 | ready-for-agent | | |
+| 02 | implemented | (ver commit) | testes inventory + format, janela capturada |
 | 03 | ready-for-agent | | |
 | 04 | ready-for-agent | | |
 | 05 | ready-for-agent | | |
@@ -25,7 +25,7 @@
 
 ## Próximo passo
 
-Ticket 02.
+Ticket 03.
 
 ## Decisões durante a execução
 

@@ -1,33 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod shell;
 mod theme;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use phoenix_core::elevation::{self, RelaunchOutcome};
-
-struct Shell;
-
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(theme::color(theme::BACKGROUND))
-            .text_color(theme::color(theme::FOREGROUND))
-            .child(
-                TitleBar::new().child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::color(theme::ACCENT))
-                        .child("Phoenix Uninstaller"),
-                ),
-            )
-            .child(div().flex_1())
-    }
-}
 
 /// Release builds always run elevated: uninstallers and leftovers under HKLM and
 /// Program Files need it. Debug builds run as the invoking user so `cargo run`
@@ -61,6 +39,6 @@ fn main() {
             window_min_size: Some(size(px(960.), px(600.))),
             ..TitleBar::window_options()
         };
-        open_window(options, cx, |_, cx| cx.new(|_| Shell)).detach_and_log_err(cx);
+        open_window(options, cx, |_, cx| cx.new(shell::Shell::new)).detach_and_log_err(cx);
     });
 }

@@ -1,0 +1,295 @@
+//! Installed programs: the same set "Programs and Features" shows, read from
+//! the uninstall roots of the environment.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use windows_registry::Key;
+
+use crate::date::Date;
+use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
+use crate::{paths, registry};
+
+/// Stable identifier of an installed program: its uninstall key and view.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProgramId(String);
+
+impl ProgramId {
+    fn of(location: &RegistryLocation) -> Self {
+        let hive = match location.hive {
+            Hive::LocalMachine => "HKLM",
+            Hive::CurrentUser => "HKCU",
+        };
+        let view = match location.view {
+            RegistryView::Native => "64",
+            RegistryView::Wow32 => "32",
+        };
+        Self(format!(r"{hive}{view}\{}", location.path.to_lowercase()))
+    }
+}
+
+impl fmt::Display for ProgramId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeSource {
+    /// `EstimatedSize` written by the installer.
+    Estimated,
+    /// Sum of the files in the install folder.
+    Computed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub bytes: u64,
+    pub source: SizeSource,
+}
+
+/// Where the program icon comes from: a file and the icon index inside it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IconSource {
+    pub path: PathBuf,
+    pub index: i32,
+}
+
+/// The official uninstaller, resolved to an explicit executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UninstallCommand {
+    Executable {
+        program: PathBuf,
+        arguments: String,
+    },
+    /// Run as `msiexec.exe /X{product code}` from System32.
+    WindowsInstaller {
+        product_code: String,
+    },
+    /// The uninstaller executable does not exist.
+    Missing {
+        command_line: String,
+    },
+}
+
+impl UninstallCommand {
+    /// Program and arguments to launch, or `None` when the uninstaller is missing.
+    pub fn launch(&self, env: &Environment) -> Option<(PathBuf, String)> {
+        match self {
+            Self::Executable { program, arguments } => Some((program.clone(), arguments.clone())),
+            Self::WindowsInstaller { product_code } => Some((
+                env.folders.system_dir().join("msiexec.exe"),
+                format!("/X{product_code}"),
+            )),
+            Self::Missing { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstalledProgram {
+    pub id: ProgramId,
+    pub name: String,
+    pub publisher: Option<String>,
+    pub version: Option<String>,
+    pub install_location: Option<PathBuf>,
+    pub install_date: Option<Date>,
+    pub size: Option<Size>,
+    pub icon: Option<IconSource>,
+    pub uninstaller: UninstallCommand,
+    pub registry_key: RegistryLocation,
+}
+
+/// Reads every visible uninstall entry. Entries present in more than one root
+/// (same key name and display name) are listed once, from the first root.
+pub fn load_programs(env: &Environment) -> Vec<InstalledProgram> {
+    let mut seen = HashSet::new();
+    let mut programs = Vec::new();
+    for root in &env.uninstall_roots {
+        let Some(root_key) = registry::open(root) else {
+            continue;
+        };
+        for name in registry::subkey_names(&root_key) {
+            let location = root.child(&name);
+            let Some(key) = registry::open(&location) else {
+                continue;
+            };
+            let Some(program) = read_entry(&key, location, env) else {
+                continue;
+            };
+            if seen.insert((name.to_lowercase(), program.name.to_lowercase())) {
+                programs.push(program);
+            }
+        }
+    }
+    programs
+}
+
+/// Whether an uninstall entry still exists.
+pub fn is_registered(location: &RegistryLocation) -> bool {
+    registry::exists(location)
+}
+
+fn read_entry(
+    key: &Key,
+    location: RegistryLocation,
+    env: &Environment,
+) -> Option<InstalledProgram> {
+    let name = registry::string(key, "DisplayName")?;
+    let command_line = registry::string(key, "UninstallString")?;
+    if is_hidden(key) {
+        return None;
+    }
+    let product_code = (registry::u32(key, "WindowsInstaller") == Some(1))
+        .then(|| location.name())
+        .filter(|name| is_guid(name))
+        .map(str::to_owned);
+    let uninstaller = resolve_command(&command_line, product_code, env);
+    let icon = registry::string(key, "DisplayIcon")
+        .and_then(|value| parse_icon(&value))
+        .or_else(|| match &uninstaller {
+            UninstallCommand::Executable { program, .. } => Some(IconSource {
+                path: program.clone(),
+                index: 0,
+            }),
+            _ => None,
+        });
+    Some(InstalledProgram {
+        id: ProgramId::of(&location),
+        name,
+        publisher: registry::string(key, "Publisher"),
+        version: registry::string(key, "DisplayVersion"),
+        install_location: registry::string(key, "InstallLocation")
+            .map(|value| paths::clean(&value)),
+        install_date: registry::string(key, "InstallDate")
+            .and_then(|value| Date::parse_compact(&value))
+            .or_else(|| registry::last_write_date(key)),
+        size: registry::u32(key, "EstimatedSize")
+            .filter(|&kb| kb > 0)
+            .map(|kb| Size {
+                bytes: u64::from(kb) * 1024,
+                source: SizeSource::Estimated,
+            }),
+        icon,
+        uninstaller,
+        registry_key: location,
+    })
+}
+
+fn is_hidden(key: &Key) -> bool {
+    registry::u32(key, "SystemComponent") == Some(1)
+        || registry::string(key, "ParentKeyName").is_some()
+        || registry::string(key, "ReleaseType").is_some_and(|kind| {
+            ["update", "hotfix", "security update"].contains(&kind.to_lowercase().as_str())
+        })
+}
+
+fn parse_icon(value: &str) -> Option<IconSource> {
+    let value = value.trim();
+    let (path, index) = match value.rsplit_once(',') {
+        Some((path, index)) if index.trim().parse::<i32>().is_ok() => {
+            (path, index.trim().parse().ok()?)
+        }
+        _ => (value, 0),
+    };
+    let path = paths::clean(&paths::expand_env(path));
+    (!path.as_os_str().is_empty()).then_some(IconSource { path, index })
+}
+
+fn resolve_command(
+    command_line: &str,
+    product_code: Option<String>,
+    env: &Environment,
+) -> UninstallCommand {
+    let missing = || UninstallCommand::Missing {
+        command_line: command_line.to_owned(),
+    };
+    let expanded = paths::expand_env(command_line.trim());
+    let Some((program, arguments)) = split_program(&expanded, env) else {
+        return match product_code {
+            Some(product_code) => UninstallCommand::WindowsInstaller { product_code },
+            None => missing(),
+        };
+    };
+    let is_msiexec = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec")
+        });
+    if is_msiexec && let Some(product_code) = find_guid(&arguments).or(product_code) {
+        return UninstallCommand::WindowsInstaller { product_code };
+    }
+    if program.is_file() {
+        UninstallCommand::Executable { program, arguments }
+    } else {
+        missing()
+    }
+}
+
+/// Splits a command line into an explicit program path and its arguments.
+///
+/// Quoted paths are taken as written. Unquoted paths take the longest prefix
+/// ending in `.exe` that exists, so a planted `C:\Program.exe` never wins the
+/// way it would with `CreateProcess` guessing. Bare names resolve only in the
+/// Windows folders, never in the working directory.
+fn split_program(command_line: &str, env: &Environment) -> Option<(PathBuf, String)> {
+    if let Some(rest) = command_line.strip_prefix('"') {
+        let (program, arguments) = rest.split_once('"')?;
+        return Some((resolve_bare(program, env), arguments.trim().to_owned()));
+    }
+    let tokens: Vec<&str> = command_line.split(' ').collect();
+    let mut first_exe = None;
+    for end in (1..=tokens.len()).rev() {
+        let candidate = tokens[..end].join(" ");
+        if !candidate.to_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let program = resolve_bare(&candidate, env);
+        let arguments = tokens[end..].join(" ").trim().to_owned();
+        if program.is_file() {
+            return Some((program, arguments));
+        }
+        first_exe = Some((program, arguments));
+    }
+    first_exe.or_else(|| {
+        let (program, arguments) = command_line.split_once(' ').unwrap_or((command_line, ""));
+        Some((resolve_bare(program, env), arguments.trim().to_owned()))
+    })
+}
+
+fn resolve_bare(program: &str, env: &Environment) -> PathBuf {
+    let program = program.trim();
+    if program.contains(['\\', '/']) {
+        return PathBuf::from(program);
+    }
+    let file = if Path::new(program).extension().is_some() {
+        program.to_owned()
+    } else {
+        format!("{program}.exe")
+    };
+    let system = env.folders.system_dir().join(&file);
+    if system.is_file() {
+        return system;
+    }
+    let windows = env.folders.windows.join(&file);
+    if windows.is_file() { windows } else { system }
+}
+
+fn find_guid(text: &str) -> Option<String> {
+    let start = text.find('{')?;
+    let candidate = text.get(start..start + 38)?;
+    is_guid(candidate).then(|| candidate.to_uppercase())
+}
+
+fn is_guid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 38
+        && bytes[0] == b'{'
+        && bytes[37] == b'}'
+        && bytes[1..37].iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
