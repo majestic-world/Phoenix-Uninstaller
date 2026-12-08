@@ -30,8 +30,8 @@ use crate::theme::{self, color};
 /// Icons are extracted larger than drawn so they stay crisp on scaled displays.
 const ICON_PIXELS: u32 = 48;
 
-/// Taller than the library's default so the search box has room around it.
-const TITLE_BAR_HEIGHT: f32 = 64.;
+/// The search field has more vertical room than the native caption controls.
+const HEADER_HEIGHT: Pixels = px(64.);
 
 /// Diameter of the progress ring; `RING_ARC` is drawn for this size.
 const RING: f32 = 184.;
@@ -322,41 +322,41 @@ impl Shell {
         }
     }
 
-    /// The search box only shows on the programs screen, where it applies.
     fn render_title_bar(&self) -> impl IntoElement {
-        let searchable = matches!(self.flow.screen(), Screen::Programs);
-        TitleBar::new().h(px(TITLE_BAR_HEIGHT)).child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .child(
+        div()
+            .relative()
+            .flex_none()
+            .h(HEADER_HEIGHT)
+            .child(
+                TitleBar::new().child(
                     div()
-                        .w(px(220.))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(theme::ACCENT))
                         .child("Phoenix Uninstaller"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .justify_center()
-                        .children(searchable.then(|| {
-                            let input = Input::new(&self.search)
-                                .large()
-                                .focus_bordered(false)
-                                .cleanable(true)
-                                .prefix(Icon::new(IconName::Search));
-                            div()
-                                .w(px(420.))
-                                .mt(px(10.))
-                                .child(Styled::h(input, rems(2.75 * 0.9)))
-                        })),
-                )
-                .child(div().w(px(220.))),
-        )
+                ),
+            )
+            .children(matches!(self.flow.screen(), Screen::Programs).then(|| {
+                let input = Input::new(&self.search)
+                    .large()
+                    .focus_bordered(false)
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search));
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("title-search")
+                            .occlude()
+                            .w(px(420.))
+                            .mt(px(10.))
+                            .child(Styled::h(input, rems(2.75 * 0.9))),
+                    )
+            }))
     }
 
     fn render_icon(&self, program: &InstalledProgram, size: f32) -> AnyElement {
