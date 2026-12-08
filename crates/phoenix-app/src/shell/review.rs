@@ -1,7 +1,11 @@
 //! The leftover review, its confirmation and the removal in progress.
 
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use phoenix_app::flow::{
     ItemStatus, Review, confidence_label, kind_label, leftovers_headline, location_label,
@@ -14,7 +18,7 @@ use super::{Shell, action_cursor, buttons, dialog, headline, hint, mark, pill, r
 use crate::theme::{self, color};
 
 /// Indentation of each level of the leftover tree.
-const INDENT: f32 = 26.;
+const INDENT: f32 = 18.;
 const FILES_PER_PAGE: usize = 25;
 
 impl Shell {
@@ -50,10 +54,14 @@ impl Shell {
         let partial = review.selected_count() > 0 && !review.all_selected();
         let can_remove = review.can_remove();
         dialog()
+            .max_h_full()
+            .px_6()
+            .py_5()
+            .gap_3()
             .items_start()
             .child(
                 div()
-                    .text_lg()
+                    .text_xl()
                     .font_weight(FontWeight::MEDIUM)
                     .child(leftovers_headline(uninstalled)),
             )
@@ -64,39 +72,43 @@ impl Shell {
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .rounded(px(10.))
-                    .bg(color(theme::BACKGROUND))
-                    .border_1()
-                    .border_color(color(theme::BORDER))
-                    .child(self.render_tree(review, cx)),
+                    .px_2()
+                    .py_1()
+                    .rounded(px(8.))
+                    .bg(color(theme::SURFACE))
+                    .child(self.render_tree(review, cx))
+                    .overflow_y_scrollbar(),
             )
             .child(
-                div().w_full().flex().items_center().child(
-                    Checkbox::new("select-all")
-                        .cursor_pointer()
-                        .label("Selecionar tudo")
-                        .checked(review.all_selected())
-                        .indeterminate(partial)
-                        .on_click(cx.listener(|this, _: &bool, _, cx| {
-                            if let Some(review) = this.flow.review_mut() {
-                                review.select_all();
-                            }
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(
-                div().w_full().flex().justify_center().child(buttons([
-                    pill("review-close", "Fechar", false)
-                        .tooltip("Volta à lista sem remover nada")
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx))),
-                    pill("remove", &review.remove_label(), true)
-                        .cursor(action_cursor(can_remove))
-                        .disabled(!can_remove)
-                        .on_click(cx.listener(|this, _, _, cx| this.request_removal(cx))),
-                ])),
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Checkbox::new("select-all")
+                            .cursor_pointer()
+                            .label("Selecionar tudo")
+                            .checked(review.all_selected())
+                            .indeterminate(partial)
+                            .on_click(cx.listener(|this, _: &bool, _, cx| {
+                                if let Some(review) = this.flow.review_mut() {
+                                    review.select_all();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div().flex().gap_3().children([
+                            pill("review-close", "Fechar", false)
+                                .tooltip("Volta à lista sem remover nada")
+                                .on_click(cx.listener(|this, _, _, cx| this.finish_flow(cx))),
+                            pill("remove", &review.remove_label(), true)
+                                .cursor(action_cursor(can_remove))
+                                .disabled(!can_remove)
+                                .on_click(cx.listener(|this, _, _, cx| this.request_removal(cx))),
+                        ]),
+                    ),
             )
     }
 
@@ -134,7 +146,9 @@ impl Shell {
                 if open {
                     for index in items {
                         rows.push(self.render_leftover(review, index, cx));
-                        if let Some(contents) = &review.leftover(index).contents {
+                        if let Some(contents) = &review.leftover(index).contents
+                            && !self.collapsed_folders.contains(&index)
+                        {
                             rows.push(self.render_folder_contents(index, contents, cx));
                         }
                     }
@@ -155,10 +169,12 @@ impl Shell {
             .flex()
             .flex_col()
             .flex_none()
-            // Nest the preview under the folder name, past its checkbox and icon.
-            .pl(px(8. + 6. * INDENT))
+            // Continue the branch from the folder icon, not from the checkbox.
+            .ml(px(8. + 2. * INDENT + 50.))
+            .border_l_1()
+            .border_color(color(theme::BORDER))
             .pr_3()
-            .pb_2()
+            .text_color(color(theme::MUTED))
             .text_sm();
         if contents.incomplete {
             preview = preview.child(
@@ -183,17 +199,29 @@ impl Shell {
             .min(pages - 1);
         let start = page * FILES_PER_PAGE;
         let mut previous_parent = None;
-        for file in contents.files[start..].iter().take(FILES_PER_PAGE) {
+        for (offset, file) in contents.files[start..]
+            .iter()
+            .take(FILES_PER_PAGE)
+            .enumerate()
+        {
             let parent = file.parent();
-            if parent != previous_parent {
-                let heading = parent
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .map_or_else(|| "Nesta pasta".into(), |path| path.display().to_string());
-                preview = preview.child(div().font_weight(FontWeight::MEDIUM).child(heading));
+            let nested = parent.filter(|path| !path.as_os_str().is_empty());
+            if let Some(path) = nested.filter(|_| parent != previous_parent) {
+                preview = preview.child(branch_row(
+                    LeftoverKind::Folder,
+                    offset,
+                    path.display().to_string(),
+                    false,
+                ));
                 previous_parent = parent;
             }
             if let Some(name) = file.file_name() {
-                preview = preview.child(div().pl_3().child(name.to_string_lossy().into_owned()));
+                preview = preview.child(branch_row(
+                    LeftoverKind::File,
+                    offset,
+                    name.to_string_lossy().into_owned(),
+                    nested.is_some(),
+                ));
             }
         }
         if pages > 1 {
@@ -201,9 +229,15 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
+                    .pl_3()
+                    .py_1()
                     .gap_2()
                     .child(
-                        pill(("files-prev", index), "Anterior", false)
+                        Button::new(("files-prev", index))
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip("Página anterior")
                             .disabled(page == 0)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.folder_pages.insert(index, page.saturating_sub(1));
@@ -212,7 +246,11 @@ impl Shell {
                     )
                     .child(format!("Página {} de {pages}", page + 1))
                     .child(
-                        pill(("files-next", index), "Próxima", false)
+                        Button::new(("files-next", index))
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronRight)
+                            .tooltip("Próxima página")
                             .disabled(page + 1 == pages)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.folder_pages.insert(index, page + 1);
@@ -263,44 +301,57 @@ impl Shell {
             }
             cx.notify();
         });
-        tree_row(id.clone(), if kind.is_some() { 1. } else { 0. }, 36.)
-            .on_click(toggle_open)
-            .child(
-                div()
-                    .w(px(16.))
-                    .flex_none()
-                    .text_color(color(theme::MUTED))
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .small(),
-                    ),
-            )
-            .child(
-                Checkbox::new(SharedString::from(format!("{id}-check")))
-                    .checked(all)
-                    .indeterminate(selected > 0 && !all)
-                    .on_click(toggle_items),
-            )
-            .children(kind.map(kind_icon))
-            .child(
-                div()
-                    .font_weight(if kind.is_none() {
-                        FontWeight::SEMIBOLD
+        tree_row(
+            id.clone(),
+            if kind.is_some() { 1. } else { 0. },
+            if kind.is_some() { 26. } else { 32. },
+        )
+        .on_click(toggle_open)
+        .child(
+            div()
+                .w(px(16.))
+                .flex_none()
+                .text_color(color(theme::MUTED))
+                .child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
                     } else {
-                        FontWeight::NORMAL
+                        IconName::ChevronRight
                     })
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(color(theme::MUTED))
-                    .child(format!("({totals})")),
-            )
+                    .small(),
+                ),
+        )
+        .child(
+            Checkbox::new(SharedString::from(format!("{id}-check")))
+                .checked(all)
+                .indeterminate(selected > 0 && !all)
+                .on_click(toggle_items),
+        )
+        .child(match kind {
+            Some(kind) => kind_icon(kind).into_any_element(),
+            None => Icon::empty()
+                .path("icons/package-check.svg")
+                .size(px(16.))
+                .text_color(color(theme::ACCENT))
+                .into_any_element(),
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(if kind.is_none() {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(title),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(color(theme::MUTED))
+                .child(format!("({totals})")),
+        )
     }
 
     fn render_leftover(
@@ -329,51 +380,60 @@ impl Shell {
             Confidence::Medium => theme::WARNING,
             Confidence::Low => theme::MUTED,
         };
-        tree_row(SharedString::from(format!("leftover-{index}")), 2., 46.)
+        let path = SharedString::from(location_label(&leftover.location));
+        let tooltip_path = path.clone();
+        let reason = reason_label(leftover.reason);
+        let confidence = confidence_label(leftover.confidence);
+        tree_row(SharedString::from(format!("leftover-{index}")), 2., 26.)
+            .tooltip(move |window, cx| {
+                Tooltip::new(format!(
+                    "{tooltip_path}\n{reason} · Confiança: {confidence}"
+                ))
+                .build(window, cx)
+            })
             .on_click(toggle)
-            .child(div().w(px(16.)).flex_none())
+            .child(if leftover.contents.is_some() {
+                div()
+                    .id(("folder-disclosure", index))
+                    .w(px(16.))
+                    .flex_none()
+                    .text_color(color(theme::MUTED))
+                    .child(
+                        Icon::new(if self.collapsed_folders.contains(&index) {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .small(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !this.collapsed_folders.remove(&index) {
+                            this.collapsed_folders.insert(index);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                div().w(px(16.)).flex_none().into_any_element()
+            })
             .child(
                 Checkbox::new(("leftover-check", index))
                     .checked(review.is_selected(index))
                     .on_click(check),
             )
             .child(kind_icon(leftover.kind))
+            .child(div().flex_1().min_w_0().truncate().child(path))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .child(location_label(&leftover.location)),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(color(theme::MUTED))
-                            .child(reason_label(leftover.reason)),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(54.))
                     .flex_none()
-                    .flex()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(color(confidence_tone))
                     .text_xs()
                     .text_color(color(confidence_tone))
-                    .child(confidence_label(leftover.confidence)),
+                    .child(format!("Confiança: {confidence}")),
             )
             .child(
                 div()
-                    .w(px(76.))
+                    .w(px(60.))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -479,13 +539,48 @@ fn render_unfinished(review: &Review) -> Option<Div> {
     })
 }
 
+/// A read-only file or subfolder. The guide connects it to its removable folder.
+fn branch_row(kind: LeftoverKind, index: usize, label: String, nested: bool) -> Stateful<Div> {
+    let label = SharedString::from(label);
+    let full_label = label.clone();
+    div()
+        .id((
+            if kind == LeftoverKind::Folder {
+                "preview-folder"
+            } else {
+                "preview-file"
+            },
+            index,
+        ))
+        .tooltip(move |window, cx| Tooltip::new(full_label.clone()).build(window, cx))
+        .flex()
+        .items_center()
+        .h(px(24.))
+        .when(nested, |row| {
+            row.ml(px(INDENT))
+                .border_l_1()
+                .border_color(color(theme::BORDER))
+        })
+        .child(div().w(px(9.)).h(px(1.)).mr_1().bg(color(theme::BORDER)))
+        .child(kind_icon(kind))
+        .child(
+            div()
+                .ml_1p5()
+                .min_w_0()
+                .truncate()
+                .text_color(color(theme::FOREGROUND))
+                .child(label),
+        )
+}
+
 fn tree_row(id: SharedString, depth: f32, height: f32) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .flex_none()
         .items_center()
-        .gap_3()
+        .text_sm()
+        .gap(px(6.))
         .h(px(height))
         .pl(px(8. + depth * INDENT))
         .pr_3()
@@ -495,14 +590,11 @@ fn tree_row(id: SharedString, depth: f32, height: f32) -> Stateful<Div> {
 }
 
 fn kind_icon(kind: LeftoverKind) -> impl IntoElement {
-    let icon = match kind {
-        LeftoverKind::Folder => IconName::Folder,
-        LeftoverKind::File => IconName::File,
-        LeftoverKind::RegistryKey => IconName::Settings,
-        LeftoverKind::Shortcut => IconName::ExternalLink,
+    let (icon, tone) = match kind {
+        LeftoverKind::Folder => (IconName::Folder, 0xe3bc77),
+        LeftoverKind::File => (IconName::File, theme::MUTED),
+        LeftoverKind::RegistryKey => (IconName::Settings, 0x88bce3),
+        LeftoverKind::Shortcut => (IconName::ExternalLink, 0xbaa5e0),
     };
-    div()
-        .flex_none()
-        .text_color(color(theme::MUTED))
-        .child(Icon::new(icon).small())
+    Icon::new(icon).size(px(15.)).text_color(color(tone))
 }
