@@ -96,12 +96,22 @@ const SKIPPED_SOFTWARE_KEYS: [&str; 7] = [
     "policies",
 ];
 
+/// The scan announces each phase as it starts, including when no candidates match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    Folders,
+    Registry,
+    Shortcuts,
+    Review,
+}
+
 /// Scans for leftovers of `snapshot`. `installed` is the current inventory;
 /// the snapshot's own entry, when still registered, is not treated as another program.
 pub fn scan_leftovers(
     snapshot: &ProgramSnapshot,
     installed: &[InstalledProgram],
     env: &Environment,
+    mut entering: impl FnMut(ScanPhase),
 ) -> Vec<Leftover> {
     let _apartment = Apartment::enter();
     let others: Vec<InstalledProgram> = installed
@@ -111,11 +121,15 @@ pub fn scan_leftovers(
         .collect();
     let scan = Scan::new(snapshot, &others, env);
     let mut found = Vec::new();
+    entering(ScanPhase::Folders);
     scan.install_folders(&mut found);
     scan.folders(&mut found);
+    entering(ScanPhase::Registry);
     scan.registry(&mut found);
-    scan.shortcuts(&mut found);
     scan.uninstall_entry(&mut found);
+    entering(ScanPhase::Shortcuts);
+    scan.shortcuts(&mut found);
+    entering(ScanPhase::Review);
     let guard = Guard::new(env, &others);
     found.retain(|leftover| match &leftover.location {
         Location::Path(path) => guard.check_path(path).is_ok(),

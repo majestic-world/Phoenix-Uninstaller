@@ -10,6 +10,7 @@ name = "phoenix-uninstaller"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "2"
 gpui-kit.workspace = true
 phoenix-core.workspace = true
 image = { version = "0.25", default-features = false }

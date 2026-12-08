@@ -14,6 +14,7 @@ use phoenix_app::flow::{
 use phoenix_app::format::{format_size, plural};
 use phoenix_core::leftovers::{Confidence, FolderContents, LeftoverKind};
 
+use super::meter::Meter;
 use super::{Shell, action_cursor, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
@@ -28,16 +29,30 @@ impl Shell {
             return dialog()
                 .child(div().flex_1())
                 .child(ring(
-                    Some(self.spin_turn),
+                    Meter::Percent(self.scan_progress.percent),
                     theme::ACCENT,
                     div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
                         .text_color(color(theme::ACCENT))
-                        .child(Icon::new(IconName::Search).size(px(40.))),
+                        .child(
+                            Icon::new(if self.scan_progress.percent == 100 {
+                                IconName::Check
+                            } else {
+                                IconName::Search
+                            })
+                            .size(px(32.)),
+                        )
+                        .child(format!("{}%", self.scan_progress.percent)),
                 ))
-                .child(headline("Procurando restos"))
-                .child(hint(
-                    "Pastas, chaves do registro e atalhos deixados para trás…",
-                ))
+                .child(headline(if self.scan_progress.percent == 100 {
+                    "Verificação concluída"
+                } else {
+                    "Procurando restos"
+                }))
+                .child(hint(self.scan_progress.detail))
                 .child(div().flex_1());
         }
         if review.is_empty() {
@@ -500,7 +515,7 @@ impl Shell {
         dialog()
             .child(div().flex_1())
             .child(ring(
-                Some(self.spin_turn),
+                Meter::Indeterminate(self.spin_turn),
                 theme::ACCENT,
                 div()
                     .text_color(color(theme::ACCENT))

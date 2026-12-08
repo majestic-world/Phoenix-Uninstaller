@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use common::TestEnv;
 use phoenix_core::inventory::{InstalledProgram, load_programs};
-use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, UninstallOutcome, uninstall};
+use phoenix_core::uninstall::{
+    FinishSignal, ProgramSnapshot, UninstallOutcome, UninstallProgress, uninstall,
+};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-uninstaller");
 
@@ -37,7 +39,7 @@ fn waits_for_child_processes_and_confirms_removal_by_the_registry() {
         ),
     );
 
-    let outcome = uninstall(&program, &t.env, &FinishSignal::new());
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
 
     assert_eq!(
         outcome,
@@ -56,7 +58,7 @@ fn an_entry_left_behind_is_not_confirmed() {
     let t = TestEnv::new();
     let program = register(&t, "--exit 1602");
 
-    let outcome = uninstall(&program, &t.env, &FinishSignal::new());
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
 
     assert_eq!(
         outcome,
@@ -71,7 +73,7 @@ fn reboot_codes_are_reported_when_the_entry_is_gone() {
     let t = TestEnv::new();
     let program = register(&t, &format!("--delete-key \"{}\" --exit 3010", own_key(&t)));
 
-    let outcome = uninstall(&program, &t.env, &FinishSignal::new());
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
 
     assert_eq!(
         outcome,
@@ -93,7 +95,7 @@ fn a_missing_uninstaller_is_never_run() {
     let program = load_programs(&t.env).remove(0);
 
     assert_eq!(
-        uninstall(&program, &t.env, &FinishSignal::new()),
+        uninstall(&program, &t.env, &FinishSignal::new(), &Default::default()),
         UninstallOutcome::UninstallerMissing
     );
 }
@@ -114,7 +116,7 @@ fn finish_signal_stops_waiting_without_killing_the_uninstaller() {
     });
 
     let started = Instant::now();
-    let outcome = uninstall(&program, &t.env, &finish);
+    let outcome = uninstall(&program, &t.env, &finish, &Default::default());
 
     assert!(
         started.elapsed() < Duration::from_millis(2500),
@@ -211,10 +213,71 @@ fn an_ambiguous_uninstaller_is_never_run() {
         .string("UninstallString", &format!("{} /x", real.display()));
     let program = load_programs(&t.env).remove(0);
 
-    let outcome = uninstall(&program, &t.env, &FinishSignal::new());
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
 
     assert!(
         matches!(outcome, UninstallOutcome::Failed { .. }),
         "{outcome:?}"
+    );
+}
+
+#[test]
+fn reads_only_its_own_live_determinate_progress_bar_including_a_relaunched_child() {
+    fn expect_reading(progress: &UninstallProgress, expected: Option<u8>) {
+        let start = Instant::now();
+        loop {
+            let actual = progress.percent();
+            if actual == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "expected {expected:?}, got {actual:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let target = TestEnv::new();
+    let other = TestEnv::new();
+    let progress = UninstallProgress::default();
+    let unrelated = UninstallProgress::default();
+    std::thread::scope(|scope| {
+        // Dropped before joining, including on panic, so neither fixture is left running.
+        let controls = tempfile::tempdir().unwrap();
+        let control = controls.path().join("target");
+        let decoy = controls.path().join("other");
+        std::fs::write(&control, "none").unwrap();
+        std::fs::write(&decoy, "180").unwrap();
+        for (t, file, readings, handoff) in [
+            (&target, &control, &progress, "--child-delay-ms 0"),
+            (&other, &decoy, &unrelated, ""),
+        ] {
+            let program = register(
+                t,
+                &format!("{handoff} --progress-control \"{}\"", file.display()),
+            );
+            scope.spawn(move || uninstall(&program, &t.env, &FinishSignal::new(), readings));
+        }
+        expect_reading(&unrelated, Some(80));
+        assert_eq!(progress.percent(), None);
+        std::fs::write(&control, "100").unwrap();
+        expect_reading(&progress, Some(40));
+        std::fs::write(&control, "marquee").unwrap();
+        expect_reading(&progress, None);
+        std::fs::write(&control, "50").unwrap();
+        expect_reading(&progress, Some(15));
+        std::fs::write(&control, "unresponsive").unwrap();
+        expect_reading(&progress, None);
+        std::fs::write(&control, "50").unwrap();
+        expect_reading(&progress, Some(15));
+        std::fs::write(&control, "none").unwrap();
+        expect_reading(&progress, None);
+        assert_eq!(unrelated.percent(), Some(80));
+    });
+    assert_eq!(
+        unrelated.percent(),
+        None,
+        "a stopped run still has a reading"
     );
 }

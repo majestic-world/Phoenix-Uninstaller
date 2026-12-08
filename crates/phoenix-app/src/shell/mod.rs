@@ -1,6 +1,8 @@
 //! Root view: title bar, the current screen of the flow and the background work.
 
+mod meter;
 mod programs;
+mod progress;
 mod queue;
 mod report;
 mod review;
@@ -23,9 +25,11 @@ use phoenix_core::inventory::{
 };
 use phoenix_core::leftovers::{LeftoverKind, scan_leftovers};
 use phoenix_core::removal::remove_leftovers;
-use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, uninstall};
+use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, UninstallProgress, uninstall};
 
 use crate::theme::{self, color};
+use meter::ring;
+use progress::ScanProgress;
 
 /// Icons are extracted larger than drawn so they stay crisp on scaled displays.
 const ICON_PIXELS: u32 = 48;
@@ -35,11 +39,10 @@ const HEADER_HEIGHT: Pixels = px(64.);
 const CAPTION_HEIGHT: Pixels = px(44.);
 const CONTENT_INSET: Rems = rems(2.);
 
-/// Diameter of the progress ring; `RING_ARC` is drawn for this size.
+/// Diameter of the progress ring.
 const RING: f32 = 184.;
 /// One turn of the progress ring's arc.
 const RING_TURN: Duration = Duration::from_millis(1400);
-const RING_ARC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 184" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"><path d="M92 2 A90 90 0 0 1 182 92"/></svg>"#;
 
 pub struct Shell {
     env: Option<Arc<Environment>>,
@@ -53,6 +56,8 @@ pub struct Shell {
     fallback_icon: Option<Arc<RenderImage>>,
     /// "Já terminei" for the uninstaller currently running.
     finish: FinishSignal,
+    external_percent: Option<u8>,
+    scan_progress: ScanProgress,
     /// Inventory loading for the current refresh; dropping it cancels the task.
     inventory_load: Option<Task<()>>,
     /// Collapsed nodes of the leftover tree: a program group alone, or one of its sections.
@@ -92,6 +97,8 @@ impl Shell {
             icons: HashMap::new(),
             fallback_icon: None,
             finish: FinishSignal::new(),
+            external_percent: None,
+            scan_progress: ScanProgress::START,
             inventory_load: None,
             collapsed: HashSet::new(),
             collapsed_folders: HashSet::new(),
@@ -220,16 +227,41 @@ impl Shell {
         };
         let finish = self.finish.clone();
         finish.reset();
+        self.external_percent = None;
+        let progress = UninstallProgress::default();
+        let observed = progress.clone();
+        // Only redraw when the provider's reading changes. An unknown value
+        // still drives the indeterminate animation from the render loop.
+        let observe = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let value = observed.percent();
+                if this
+                    .update(cx, |this, cx| {
+                        if this.external_percent != value {
+                            this.external_percent = value;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         // Detached: an uninstaller must never be cancelled by the app.
         cx.spawn(async move |this, cx| {
             let (snapshot, outcome) = cx
                 .background_executor()
                 .spawn(async move {
                     let snapshot = ProgramSnapshot::of(&program, &env);
-                    let outcome = uninstall(&program, &env, &finish);
+                    let outcome = uninstall(&program, &env, &finish, &progress);
                     (snapshot, outcome)
                 })
                 .await;
+            drop(observe);
             this.update(cx, |this, cx| {
                 this.flow.record(index, snapshot, outcome);
                 this.run_next(cx);
@@ -247,18 +279,48 @@ impl Shell {
         let Some(targets) = self.flow.begin_scan() else {
             return;
         };
+        self.scan_progress = ScanProgress::START;
+        let (sender, receiver) = async_channel::unbounded();
         cx.spawn(async move |this, cx| {
-            let leftovers = cx
-                .background_executor()
-                .spawn(async move {
-                    let installed = load_programs(&env);
-                    let mut seen = HashSet::new();
-                    targets
-                        .iter()
-                        .flat_map(|snapshot| scan_leftovers(snapshot, &installed, &env))
-                        .filter(|leftover| seen.insert(leftover.location.clone()))
-                        .collect::<Vec<_>>()
+            let worker = cx.background_executor().spawn(async move {
+                let installed = load_programs(&env);
+                let mut seen = HashSet::new();
+                let total = targets.len();
+                targets
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, snapshot)| {
+                        scan_leftovers(snapshot, &installed, &env, |phase| {
+                            let _ = sender.try_send(ScanProgress::entering(index, total, phase));
+                        })
+                    })
+                    .filter(|leftover| seen.insert(leftover.location.clone()))
+                    .collect::<Vec<_>>()
+            });
+            while let Ok(progress) = receiver.recv().await {
+                if this
+                    .update(cx, |this, cx| {
+                        this.scan_progress = progress;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let leftovers = worker.await;
+            if this
+                .update(cx, |this, cx| {
+                    this.scan_progress = ScanProgress::READY;
+                    cx.notify();
                 })
+                .is_err()
+            {
+                return;
+            }
+            // Give the completed ring a paint before replacing it with the results.
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
                 .await;
             this.update(cx, |this, cx| {
                 this.flow.scan_finished(leftovers);
@@ -330,12 +392,13 @@ impl Shell {
     fn spinning(&self) -> bool {
         match self.flow.screen() {
             Screen::Queue(items) => queue_focus(items).is_some_and(|index| {
-                matches!(
-                    items[index].status,
-                    ItemStatus::Running | ItemStatus::Waiting
-                )
+                self.external_percent.is_none()
+                    && matches!(
+                        items[index].status,
+                        ItemStatus::Running | ItemStatus::Waiting
+                    )
             }),
-            Screen::Review(review) => review.scanning(),
+            Screen::Review(_) => false,
             Screen::Removing(_) => true,
             Screen::Programs
             | Screen::ConfirmUninstall(_)
@@ -589,39 +652,6 @@ pub(super) fn pill(id: impl Into<ElementId>, label: &str, primary: bool) -> Butt
     } else {
         button.secondary()
     }
-}
-
-/// A circle around `content`. With `turn` an arc in `tone` runs around it at
-/// that fraction of a turn; without, the whole circle takes `tone`.
-pub(super) fn ring(turn: Option<f32>, tone: u32, content: impl IntoElement) -> Div {
-    let track = div()
-        .absolute()
-        .inset_0()
-        .rounded_full()
-        .border_4()
-        .border_color(color(if turn.is_some() {
-            theme::RING_TRACK
-        } else {
-            tone
-        }));
-    div()
-        .relative()
-        .flex_none()
-        .size(px(RING))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(track)
-        .children(turn.map(|turn| {
-            div().absolute().inset_0().child(
-                Icon::empty()
-                    .data(RING_ARC)
-                    .size(px(RING))
-                    .text_color(color(tone))
-                    .rotate(percentage(turn)),
-            )
-        }))
-        .child(content)
 }
 
 /// A small circled icon that opens a final or decision dialog.

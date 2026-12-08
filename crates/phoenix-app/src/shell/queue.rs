@@ -9,6 +9,8 @@ use phoenix_app::flow::{
 use phoenix_app::format::format_size;
 use phoenix_core::inventory::InstalledProgram;
 
+use super::meter::Meter;
+use super::progress::uninstall_percent;
 use super::{Shell, buttons, dialog, headline, hint, mark, pill, ring};
 use crate::theme::{self, color};
 
@@ -144,7 +146,14 @@ impl Shell {
         dialog()
             .child(div().flex_1())
             .child(ring(
-                spinning.then_some(self.spin_turn),
+                if spinning {
+                    self.external_percent
+                        .map_or(Meter::Indeterminate(self.spin_turn), |p| {
+                            Meter::Percent(uninstall_percent(index, items.len(), p))
+                        })
+                } else {
+                    Meter::Outline
+                },
                 tone,
                 self.render_badge(&item.program, true),
             ))

@@ -1,5 +1,9 @@
 //! Running one official uninstaller and deciding the outcome from the registry.
 
+mod observer;
+
+pub use observer::UninstallProgress;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,6 +146,7 @@ pub fn uninstall(
     program: &InstalledProgram,
     env: &Environment,
     finish: &FinishSignal,
+    progress: &UninstallProgress,
 ) -> UninstallOutcome {
     if matches!(program.uninstaller, UninstallCommand::Ambiguous { .. }) {
         return UninstallOutcome::Failed {
@@ -156,7 +161,13 @@ pub fn uninstall(
         return UninstallOutcome::UninstallerMissing;
     }
     let watched_folder = dedicated_install_folder(program, env).map(paths::normalize);
-    let exit_code = match run_and_wait(&executable, &arguments, watched_folder.as_deref(), finish) {
+    let exit_code = match run_and_wait(
+        &executable,
+        &arguments,
+        watched_folder.as_deref(),
+        finish,
+        progress,
+    ) {
         Ok(exit_code) => exit_code,
         Err(error) => {
             return UninstallOutcome::Failed {
@@ -195,6 +206,7 @@ fn run_and_wait(
     arguments: &str,
     watched_folder: Option<&str>,
     finish: &FinishSignal,
+    progress: &UninstallProgress,
 ) -> WindowsResult<Option<u32>> {
     let application = HSTRING::from(executable.as_os_str());
     let mut command_line: Vec<u16> = format!("\"{}\" {arguments}", executable.display())
@@ -233,6 +245,8 @@ fn run_and_wait(
         // %TEMP% are still tracked. If assignment fails, fall back to the folder watch.
         let tracked = AssignProcessToJobObject(job.0, handle.0).is_ok();
         ResumeThread(thread.0);
+        let _observer =
+            observer::Observer::start(process.dwProcessId, tracked.then_some(job.0), progress);
         loop {
             if finish.is_finished() {
                 break;

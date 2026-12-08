@@ -7,7 +7,7 @@ use common::TestEnv;
 use phoenix_core::env::RegistryLocation;
 use phoenix_core::inventory::{InstalledProgram, load_programs};
 use phoenix_core::leftovers::{
-    Confidence, Leftover, LeftoverKind, Location, Reason, scan_leftovers,
+    Confidence, Leftover, LeftoverKind, Location, Reason, ScanPhase, scan_leftovers,
 };
 use phoenix_core::uninstall::ProgramSnapshot;
 
@@ -41,7 +41,7 @@ fn demo(t: &TestEnv) -> ProgramSnapshot {
 }
 
 fn scan(t: &TestEnv, snapshot: &ProgramSnapshot) -> Vec<Leftover> {
-    scan_leftovers(snapshot, &load_programs(&t.env), &t.env)
+    scan_leftovers(snapshot, &load_programs(&t.env), &t.env, |_| {})
 }
 
 fn find_path<'a>(leftovers: &'a [Leftover], path: &Path) -> Option<&'a Leftover> {
@@ -93,7 +93,19 @@ fn the_remaining_install_folder_is_offered_with_high_confidence_and_its_size() {
         std::fs::write(path, [1]).unwrap();
     }
 
-    let leftovers = scan(&t, &snapshot);
+    let mut phases = Vec::new();
+    let leftovers = scan_leftovers(&snapshot, &load_programs(&t.env), &t.env, |phase| {
+        phases.push(phase);
+    });
+    assert_eq!(
+        phases,
+        [
+            ScanPhase::Folders,
+            ScanPhase::Registry,
+            ScanPhase::Shortcuts,
+            ScanPhase::Review
+        ]
+    );
 
     let folder =
         find_path(&leftovers, &t.path(r"Program Files\Phoenix Demo App")).expect("install folder");
