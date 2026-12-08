@@ -526,7 +526,7 @@ pub fn leftovers_headline(uninstalled: usize) -> String {
 /// What a removal actually took away.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RemovalTotals {
-    pub registry_keys: usize,
+    pub registry_entries: usize,
     /// Files, folders and shortcuts.
     pub paths: usize,
     /// Size of the removed paths, as measured by the scan.
@@ -546,7 +546,7 @@ pub fn removal_totals(report: &RemovalReport) -> RemovalTotals {
             continue;
         }
         match item.location {
-            Location::Registry(_) => totals.registry_keys += 1,
+            Location::Registry(_) | Location::RegistryValue { .. } => totals.registry_entries += 1,
             Location::Path(_) => {
                 totals.paths += 1;
                 totals.bytes += item.size.unwrap_or(0);
@@ -560,7 +560,7 @@ pub fn kind_label(kind: LeftoverKind) -> &'static str {
     match kind {
         LeftoverKind::Folder => "Pastas",
         LeftoverKind::File => "Arquivos",
-        LeftoverKind::RegistryKey => "Registro",
+        LeftoverKind::Registry => "Registro",
         LeftoverKind::Shortcut => "Atalhos",
     }
 }
@@ -580,6 +580,9 @@ pub fn reason_label(reason: Reason) -> &'static str {
         Reason::NameMatches => "Nome igual ao do programa",
         Reason::NameSimilar => "Nome parecido com o do programa",
         Reason::ExplicitReference => "Aponta para a pasta do programa",
+        Reason::ExecutableReference => {
+            "Valor do Windows que referencia o executável ou o instalador"
+        }
         Reason::ShortcutTarget => "Atalho para o programa",
         Reason::BrokenShortcut => "Atalho quebrado com o nome do programa",
         Reason::UninstallEntry => "Entrada de desinstalação órfã",
@@ -590,6 +593,7 @@ pub fn location_label(location: &Location) -> String {
     match location {
         Location::Path(path) => path.display().to_string(),
         Location::Registry(key) => key.to_string(),
+        Location::RegistryValue { key, name } => format!("{name} | {key}"),
     }
 }
 

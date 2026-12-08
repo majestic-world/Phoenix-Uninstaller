@@ -393,7 +393,7 @@ mod review {
 
         flow.scan_finished(vec![
             leftover("D", LeftoverKind::Folder, r"C:\d"),
-            leftover("A", LeftoverKind::RegistryKey, r"C:\a-key"),
+            leftover("A", LeftoverKind::Registry, r"C:\a-key"),
             leftover("A", LeftoverKind::Folder, r"C:\a1"),
             leftover("A", LeftoverKind::Folder, r"C:\a2"),
         ]);
@@ -419,7 +419,7 @@ mod review {
             [
                 (
                     "A".to_owned(),
-                    vec![(LeftoverKind::Folder, 2), (LeftoverKind::RegistryKey, 1)]
+                    vec![(LeftoverKind::Folder, 2), (LeftoverKind::Registry, 1)]
                 ),
                 ("D".to_owned(), vec![(LeftoverKind::Folder, 1)]),
             ]
@@ -591,13 +591,13 @@ mod removal {
     }
 
     #[test]
-    fn totals_count_removed_keys_and_paths_with_their_size() {
+    fn totals_count_removed_keys_values_and_paths_with_their_size() {
         let folder = Leftover {
             size: Some(300),
             ..leftover(r"C:\a")
         };
         let key = Leftover {
-            kind: LeftoverKind::RegistryKey,
+            kind: LeftoverKind::Registry,
             location: Location::Registry(RegistryLocation::new(
                 Hive::CurrentUser,
                 RegistryView::Native,
@@ -606,11 +606,23 @@ mod removal {
             size: None,
             ..leftover(r"C:\a")
         };
+        let value = Leftover {
+            location: Location::RegistryValue {
+                key: RegistryLocation::new(
+                    Hive::CurrentUser,
+                    RegistryView::Native,
+                    r"Software\Cache",
+                ),
+                name: r"C:\A\a.exe".into(),
+            },
+            ..key.clone()
+        };
         let report = RemovalReport {
             items: vec![
                 (folder.clone(), RemovalResult::Removed),
                 (folder.clone(), RemovalResult::Failed("em uso".into())),
                 (key.clone(), RemovalResult::Removed),
+                (value, RemovalResult::Removed),
                 (key, RemovalResult::AlreadyGone),
             ],
             backup_folder: None,
@@ -619,7 +631,7 @@ mod removal {
         assert_eq!(
             removal_totals(&report),
             RemovalTotals {
-                registry_keys: 1,
+                registry_entries: 2,
                 paths: 1,
                 bytes: 300
             }
@@ -652,7 +664,7 @@ mod removal {
         assert_eq!(
             removal_totals(&report),
             RemovalTotals {
-                registry_keys: 0,
+                registry_entries: 0,
                 paths: 2,
                 bytes: 0
             }

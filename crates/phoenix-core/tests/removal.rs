@@ -11,6 +11,12 @@ use phoenix_core::guard::Refusal;
 use phoenix_core::inventory::{InstalledProgram, ProgramId, load_programs};
 use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
 use phoenix_core::removal::{RemovalReport, RemovalResult, remove_leftovers};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_registry::Type;
+
+const STORE: &str =
+    r"SoftwareA\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store";
+const MUI: &str = r"SoftwareA\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
 
 fn path_leftover(path: &Path, kind: LeftoverKind) -> Leftover {
     Leftover {
@@ -27,10 +33,25 @@ fn path_leftover(path: &Path, kind: LeftoverKind) -> Leftover {
 fn key_leftover(key: RegistryLocation) -> Leftover {
     Leftover {
         program: ProgramId::new("gone"),
-        kind: LeftoverKind::RegistryKey,
+        kind: LeftoverKind::Registry,
         location: Location::Registry(key),
         confidence: Confidence::High,
         reason: Reason::NameMatches,
+        size: None,
+        contents: None,
+    }
+}
+
+fn value_leftover(t: &TestEnv, key: &str, name: &str) -> Leftover {
+    Leftover {
+        program: ProgramId::new("gone"),
+        kind: LeftoverKind::Registry,
+        location: Location::RegistryValue {
+            key: t.registry.location(key),
+            name: name.to_owned(),
+        },
+        confidence: Confidence::High,
+        reason: Reason::ExecutableReference,
         size: None,
         contents: None,
     }
@@ -189,6 +210,207 @@ fn registry_keys_are_backed_up_before_they_are_deleted() {
         text.contains("phoenix-backup-check"),
         "backup misses the key values: {text}"
     );
+}
+
+#[test]
+fn value_backups_import_with_the_original_type_and_bytes_without_restoring_neighbors() {
+    let t = TestEnv::new();
+    let store = t.registry.create(STORE);
+    let mui = t.registry.create(MUI);
+    let exe = t
+        .path(r"Users\Tester\Downloads\Ação-Setup.exe")
+        .display()
+        .to_string();
+    let label = format!("{exe}.FriendlyAppName");
+    let neighbor = format!("{exe}.ApplicationCompany");
+    let bytes: Vec<u8> = (0..=255).collect();
+    store.set_bytes(&exe, Type::Bytes, &bytes).unwrap();
+    mui.set_string(&label, "Ação \"edição\" 𠀀\r\nSegunda linha")
+        .unwrap();
+    mui.set_string(&neighbor, "Original company").unwrap();
+    let original = mui.get_value(&label).unwrap();
+
+    let report = remove(
+        &t,
+        &[
+            value_leftover(&t, STORE, &exe),
+            value_leftover(&t, MUI, &label),
+        ],
+    );
+
+    for (_, result) in report.items {
+        assert_eq!(result, RemovalResult::Removed);
+    }
+    assert!(t.registry.exists(STORE) && t.registry.exists(MUI));
+    assert_eq!(
+        store.get_value(&exe).unwrap_err().code(),
+        ERROR_FILE_NOT_FOUND.to_hresult()
+    );
+    assert_eq!(
+        mui.get_value(&label).unwrap_err().code(),
+        ERROR_FILE_NOT_FOUND.to_hresult()
+    );
+    assert_eq!(mui.get_string(&neighbor).unwrap(), "Original company");
+    mui.set_string(&neighbor, "New company").unwrap();
+
+    let reg = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\reg.exe");
+    let mut files: Vec<_> = std::fs::read_dir(report.backup_folder.unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    for path in files {
+        let backup = std::fs::read(&path).unwrap();
+        assert!(backup.starts_with(&[0xff, 0xfe]), "missing UTF-16LE BOM");
+        let output = Command::new(&reg)
+            .arg("import")
+            .arg(path)
+            .arg("/reg:64")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(store.get_type(&exe).unwrap(), Type::Bytes);
+    assert_eq!(store.get_bytes(&exe).unwrap(), bytes);
+    assert_eq!(mui.get_value(&label).unwrap(), original);
+    assert_eq!(mui.get_string(&neighbor).unwrap(), "New company");
+}
+
+#[test]
+fn missing_cache_values_are_not_backed_up_and_missing_keys_are_not_created() {
+    let t = TestEnv::new();
+    let exe = t
+        .path(r"Users\Tester\Downloads\Gone.exe")
+        .display()
+        .to_string();
+    let store = t.registry.create(STORE);
+    store.set_string("Neighbor", "Keep me").unwrap();
+
+    let report = remove(
+        &t,
+        &[
+            value_leftover(&t, STORE, &exe),
+            value_leftover(&t, MUI, &format!("{exe}.FriendlyAppName")),
+        ],
+    );
+
+    for (_, result) in report.items {
+        assert_eq!(result, RemovalResult::AlreadyGone);
+    }
+    assert_eq!(report.backup_folder, None);
+    assert_eq!(store.get_string("Neighbor").unwrap(), "Keep me");
+    assert!(!t.registry.exists(MUI));
+}
+
+#[test]
+fn a_failed_value_backup_leaves_the_selected_value_untouched() {
+    let mut t = TestEnv::new();
+    t.env.backup_dir = t.file("not-a-folder");
+    let store = t.registry.create(STORE);
+    let exe = t
+        .path(r"Users\Tester\Downloads\Gone.exe")
+        .display()
+        .to_string();
+    store.set_u32(&exe, 123).unwrap();
+
+    let report = remove(&t, &[value_leftover(&t, STORE, &exe)]);
+
+    assert!(matches!(report.items[0].1, RemovalResult::Failed(_)));
+    assert_eq!(store.get_u32(&exe).unwrap(), 123);
+}
+
+#[test]
+fn unrepresentable_value_names_and_malformed_string_data_are_not_removed() {
+    let t = TestEnv::new();
+    let store = t.registry.create(STORE);
+    let exe = t
+        .path(r"Users\Tester\Downloads\Gone.exe")
+        .display()
+        .to_string();
+    let multiline = format!("{exe}\r\ninjected.exe");
+    store.set_u32(&multiline, 12).unwrap();
+    // RegSetValueExW can include a NUL immediately after the supplied slice.
+    // Keep a non-NUL code unit there so the stored REG_SZ is truly unterminated.
+    let payload = b"x\0y\0";
+    store
+        .set_bytes(&exe, Type::Other(1), &payload[..2])
+        .unwrap();
+    assert_eq!(&*store.get_value(&exe).unwrap(), b"x\0");
+
+    let report = remove(
+        &t,
+        &[
+            value_leftover(&t, STORE, &multiline),
+            value_leftover(&t, STORE, &exe),
+        ],
+    );
+
+    assert!(matches!(
+        report.items[0].1,
+        RemovalResult::Refused(_) | RemovalResult::Failed(_)
+    ));
+    assert!(matches!(report.items[1].1, RemovalResult::Failed(_)));
+    assert_eq!(report.backup_folder, None);
+    assert_eq!(store.get_u32(&multiline).unwrap(), 12);
+    assert_eq!(&*store.get_value(&exe).unwrap(), b"x\0");
+}
+
+#[test]
+fn a_value_candidate_does_not_make_its_shared_parent_removable() {
+    let t = TestEnv::new();
+    let store = t.registry.create(STORE);
+    let exe = t
+        .path(r"Users\Tester\Downloads\Gone.exe")
+        .display()
+        .to_string();
+    store.set_string(&exe, "Keep me").unwrap();
+
+    let report = remove(&t, &[key_leftover(t.registry.location(STORE))]);
+
+    assert_eq!(
+        report.items[0].1,
+        RemovalResult::Refused(Refusal::ProtectedKey)
+    );
+    assert_eq!(report.backup_folder, None);
+    assert_eq!(store.get_string(&exe).unwrap(), "Keep me");
+}
+
+#[test]
+fn reinstallation_protects_the_downloaded_installer_and_other_programs_keep_their_cache() {
+    let t = TestEnv::new();
+    let installed = t.file(r"Program Files\Comeback\Comeback.exe");
+    let folder = installed.parent().unwrap();
+    t.entry("UninstallA", "Comeback")
+        .string("DisplayName", "Comeback")
+        .string("InstallLocation", &folder.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", installed.display()));
+    let program = load_programs(&t.env).remove(0);
+    let downloaded = t
+        .path(r"Users\Tester\Downloads\Comeback-Setup.exe")
+        .display()
+        .to_string();
+    let installed = installed.display().to_string();
+    let store = t.registry.create(STORE);
+    store.set_u32(&downloaded, 1).unwrap();
+    store.set_u32(&installed, 2).unwrap();
+    let same_owner = Leftover {
+        program: program.id,
+        ..value_leftover(&t, STORE, &downloaded)
+    };
+
+    let report = remove(&t, &[same_owner, value_leftover(&t, STORE, &installed)]);
+
+    for (_, result) in report.items {
+        assert_eq!(result, RemovalResult::Refused(Refusal::OtherProgram));
+    }
+    assert_eq!(report.backup_folder, None);
+    assert_eq!(store.get_u32(&downloaded).unwrap(), 1);
+    assert_eq!(store.get_u32(&installed).unwrap(), 2);
 }
 
 #[test]

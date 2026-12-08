@@ -1,6 +1,8 @@
 //! Leftover scan: what an uninstalled program left behind. Nothing here removes
 //! anything; every result is filtered by the guard before it is returned.
 
+mod cache_values;
+
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +25,7 @@ use crate::{paths, registry};
 pub enum LeftoverKind {
     Folder,
     File,
-    RegistryKey,
+    Registry,
     Shortcut,
 }
 
@@ -31,6 +33,11 @@ pub enum LeftoverKind {
 pub enum Location {
     Path(PathBuf),
     Registry(RegistryLocation),
+    /// A single named value, never the shared key that contains it.
+    RegistryValue {
+        key: RegistryLocation,
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -52,6 +59,8 @@ pub enum Reason {
     NameSimilar,
     /// A registry value points into the install folder.
     ExplicitReference,
+    /// A per-user Windows cache value identifies the executable or its installer.
+    ExecutableReference,
     /// A shortcut points into the program's folders.
     ShortcutTarget,
     /// A shortcut named after the program whose target no longer exists.
@@ -134,6 +143,7 @@ pub fn scan_leftovers(
     found.retain(|leftover| match &leftover.location {
         Location::Path(path) => guard.check_path(path).is_ok(),
         Location::Registry(key) => guard.check_key(key).is_ok(),
+        Location::RegistryValue { key, name } => guard.check_registry_value(key, name).is_ok(),
     });
     let mut found = outermost(found);
     for leftover in &mut found {
@@ -370,6 +380,7 @@ impl<'a> Scan<'a> {
         for root in &self.env.software_roots {
             self.walk_key(root, 0, found);
         }
+        self.cache_values(found);
     }
 
     fn walk_key(&self, location: &RegistryLocation, level: usize, found: &mut Vec<Leftover>) {
@@ -392,7 +403,7 @@ impl<'a> Scan<'a> {
             match offered {
                 Some((confidence, reason)) => {
                     found.push(self.leftover(
-                        LeftoverKind::RegistryKey,
+                        LeftoverKind::Registry,
                         Location::Registry(child),
                         confidence,
                         reason,
@@ -482,7 +493,7 @@ impl<'a> Scan<'a> {
     fn uninstall_entry(&self, found: &mut Vec<Leftover>) {
         if registry::exists(&self.snapshot.registry_key) {
             found.push(self.leftover(
-                LeftoverKind::RegistryKey,
+                LeftoverKind::Registry,
                 Location::Registry(self.snapshot.registry_key.clone()),
                 Confidence::High,
                 Reason::UninstallEntry,
@@ -540,10 +551,15 @@ fn contains(outer: &Location, inner: &Location) -> bool {
         (Location::Path(outer), Location::Path(inner)) => {
             paths::is_within(&paths::normalize(inner), &paths::normalize(outer))
         }
-        (Location::Registry(outer), Location::Registry(inner)) => inner.is_within(outer),
-        (Location::Path(_), Location::Registry(_)) | (Location::Registry(_), Location::Path(_)) => {
-            false
-        }
+        (
+            Location::Registry(outer),
+            Location::Registry(inner) | Location::RegistryValue { key: inner, .. },
+        ) => inner.is_within(outer),
+        (
+            Location::RegistryValue { key: a, name: x },
+            Location::RegistryValue { key: b, name: y },
+        ) => a == b && x.eq_ignore_ascii_case(y),
+        _ => false,
     }
 }
 
@@ -551,6 +567,7 @@ fn location_text(location: &Location) -> String {
     match location {
         Location::Path(path) => path.display().to_string().to_lowercase(),
         Location::Registry(key) => key.to_string().to_lowercase(),
+        Location::RegistryValue { key, name } => format!("{key} | {name}").to_lowercase(),
     }
 }
 

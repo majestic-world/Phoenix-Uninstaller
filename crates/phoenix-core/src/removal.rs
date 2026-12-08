@@ -1,6 +1,8 @@
 //! Removing the leftovers the user selected: files and folders go to the
-//! Recycle Bin, registry keys are exported to `.reg` before deletion, and every
+//! Recycle Bin, registry items are exported to `.reg` before deletion, and every
 //! item is checked again by the guard right before it is touched.
+
+mod value;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -39,7 +41,7 @@ pub enum RemovalResult {
 #[derive(Clone, Debug)]
 pub struct RemovalReport {
     pub items: Vec<(Leftover, RemovalResult)>,
-    /// Where the `.reg` backups of this removal were written, if any key was exported.
+    /// Where the `.reg` backups of this removal were written, if any.
     pub backup_folder: Option<PathBuf>,
 }
 
@@ -68,6 +70,15 @@ pub fn remove_leftovers(
         .map(|item| {
             let result = match &item.location {
                 Location::Path(path) => remove_path(path, &guard),
+                Location::RegistryValue { key, name } => {
+                    match guard.check_registry_value(key, name) {
+                        Err(refusal) => RemovalResult::Refused(refusal),
+                        Ok(()) if staying.iter().any(|program| program.id == item.program) => {
+                            RemovalResult::Refused(Refusal::OtherProgram)
+                        }
+                        Ok(()) => value::remove(key, name, &mut backups),
+                    }
+                }
                 Location::Registry(key) => remove_key(key, &guard, &mut backups),
             };
             (item.clone(), result)
@@ -187,17 +198,17 @@ impl Backups {
         }
     }
 
-    fn export(&mut self, key: &RegistryLocation) -> Result<(), String> {
-        let folder = match &self.folder {
-            Some(folder) => folder.clone(),
-            None => {
-                let folder = new_backup_folder(&self.root)?;
-                self.folder = Some(folder.clone());
-                folder
-            }
+    fn next_file(&mut self, key: &RegistryLocation) -> Result<PathBuf, String> {
+        let folder = match &mut self.folder {
+            Some(folder) => folder,
+            slot @ None => slot.insert(new_backup_folder(&self.root)?),
         };
         self.count += 1;
-        let file = folder.join(format!("{:02}-{}.reg", self.count, file_name(key.name())));
+        Ok(folder.join(format!("{:02}-{}.reg", self.count, file_name(key.name()))))
+    }
+
+    fn export(&mut self, key: &RegistryLocation) -> Result<(), String> {
+        let file = self.next_file(key)?;
         let hive = match key.hive {
             Hive::LocalMachine => "HKLM",
             Hive::CurrentUser => "HKCU",

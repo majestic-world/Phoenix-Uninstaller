@@ -46,7 +46,7 @@ impl Shell {
         }
         cards.push(stat_card(
             "icons/database-check.svg",
-            totals.registry_keys.to_string(),
+            totals.registry_entries.to_string(),
             "Entradas do registro",
         ));
         cards.push(stat_card(

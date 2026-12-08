@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::env::{Environment, RegistryLocation};
 use crate::inventory::{InstalledProgram, protected_install_folders};
-use crate::{paths, registry};
+use crate::{paths, registry, registry_cache};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -100,6 +100,14 @@ impl Guard {
             return Err(Refusal::OtherProgram);
         }
         Ok(())
+    }
+
+    /// Shared keys remain protected by `check_key`; only these specific named
+    /// values may be removed, and never if the path belongs to a staying program.
+    pub fn check_registry_value(&self, key: &RegistryLocation, name: &str) -> Result<(), Refusal> {
+        let path = registry_cache::executable(key, name, &self.software_roots)
+            .ok_or(Refusal::ProtectedKey)?;
+        self.check_path(&path)
     }
 
     pub fn check_key(&self, key: &RegistryLocation) -> Result<(), Refusal> {

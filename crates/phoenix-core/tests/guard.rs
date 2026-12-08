@@ -141,6 +141,40 @@ fn refuses_protected_registry_keys() {
 }
 
 #[test]
+fn shared_cache_permission_applies_only_to_an_executable_value_in_the_exact_user_key() {
+    let t = TestEnv::new();
+    let guard = guard(&t);
+    let root = t.registry.location("SoftwareA");
+    let suffix = r"Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
+    let key = root.child(suffix);
+    let name = r"C:\Apps\Paseo\Paseo.exe.FriendlyAppName";
+    assert_eq!(guard.check_registry_value(&key, name), Ok(()));
+    assert_eq!(guard.check_key(&key), Err(Refusal::ProtectedKey));
+    for other in [
+        key.child("Unrelated"),
+        root.child("WOW6432Node").child(suffix),
+        RegistryLocation::new(Hive::LocalMachine, key.view, &key.path),
+        RegistryLocation::new(key.hive, RegistryView::Wow32, &key.path),
+    ] {
+        assert_eq!(
+            guard.check_registry_value(&other, name),
+            Err(Refusal::ProtectedKey)
+        );
+    }
+    for invalid in [
+        r"Paseo.exe.FriendlyAppName",
+        r"C:\Apps\Paseo\Paseo.exe.Unknown",
+        r"C:\Apps\Paseo\..\Shared\Other.exe.FriendlyAppName",
+        r"C:\Apps\Paseo.exe:stream.exe.FriendlyAppName",
+    ] {
+        assert_eq!(
+            guard.check_registry_value(&key, invalid),
+            Err(Refusal::ProtectedKey)
+        );
+    }
+}
+
+#[test]
 fn allows_vendor_keys_and_uninstall_entries() {
     let t = TestEnv::new();
     let guard = guard(&t);

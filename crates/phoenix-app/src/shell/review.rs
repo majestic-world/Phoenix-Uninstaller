@@ -470,8 +470,8 @@ impl Shell {
                 plural(review.selected_count(), "item", "itens")
             )))
             .child(hint(
-                "Arquivos e pastas vão para a Lixeira. Chaves do registro são salvas em um arquivo \
-                 .reg antes de serem apagadas. Cada item é verificado de novo antes da remoção.",
+                "Arquivos e pastas vão para a Lixeira. Entradas do Registro são salvas em .reg \
+                 antes da remoção. Remover um valor não apaga a chave que o contém.",
             ))
             .child(
                 div()
@@ -608,7 +608,7 @@ fn kind_icon(kind: LeftoverKind) -> impl IntoElement {
     let (icon, tone) = match kind {
         LeftoverKind::Folder => (IconName::Folder, 0xe3bc77),
         LeftoverKind::File => (IconName::File, theme::MUTED),
-        LeftoverKind::RegistryKey => (IconName::Settings, 0x88bce3),
+        LeftoverKind::Registry => (IconName::Settings, 0x88bce3),
         LeftoverKind::Shortcut => (IconName::ExternalLink, 0xbaa5e0),
     };
     Icon::new(icon).size(px(15.)).text_color(color(tone))

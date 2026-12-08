@@ -247,7 +247,7 @@ fn registry_keys_named_after_the_product_or_pointing_to_it_are_found() {
     .expect("named key");
     assert_eq!(
         (named.kind, named.confidence),
-        (LeftoverKind::RegistryKey, Confidence::High)
+        (LeftoverKind::Registry, Confidence::High)
     );
     let explicit =
         find_key(&leftovers, &t.registry.location(r"SoftwareB\XyzSettings")).expect("explicit key");
@@ -267,6 +267,136 @@ fn registry_keys_named_after_the_product_or_pointing_to_it_are_found() {
         .is_none()
     );
     assert!(find_key(&leftovers, &t.registry.location(r"SoftwareA\Phoenix Demo")).is_none());
+}
+
+const COMPAT_STORE: &str =
+    r"SoftwareA\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store";
+const APP_SWITCHED: &str =
+    r"SoftwareA\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched";
+const MUI_CACHE: &str =
+    r"SoftwareA\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
+
+fn cache_entries(leftovers: &[Leftover]) -> Vec<(&RegistryLocation, &str, Confidence)> {
+    leftovers
+        .iter()
+        .filter_map(|entry| match &entry.location {
+            Location::RegistryValue { key, name } => {
+                assert_eq!(entry.kind, LeftoverKind::Registry);
+                assert_eq!(entry.reason, Reason::ExecutableReference);
+                Some((key, name.as_str(), entry.confidence))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn shared_caches_offer_only_values_identifying_the_program_or_its_downloaded_installer() {
+    let t = TestEnv::new();
+    let install = r"Users\Tester\AppData\Local\Programs\Paseo";
+    let snapshot = uninstalled(&t, "Paseo 0.20.2", "Paseo", install);
+    let exe = t.path(install).join("Paseo.exe").display().to_string();
+    let installer = "Paseo-Setup-0.19.1-x64.exe";
+    let setup = t
+        .env
+        .folders
+        .downloads
+        .join(installer)
+        .display()
+        .to_string();
+    let friendly = format!("{setup}.FriendlyAppName");
+    let company = format!("{setup}.ApplicationCompany");
+
+    let store = t.registry.create(COMPAT_STORE);
+    for name in [&exe, &setup] {
+        store
+            .set_bytes(name.as_str(), windows_registry::Type::Bytes, &[1, 0])
+            .unwrap();
+    }
+    let usage = t.registry.create(APP_SWITCHED);
+    // Synthetic full-path usage entry; an AUMID alone is not path evidence.
+    usage.set_u32(exe.as_str(), 3).unwrap();
+    usage.set_u32("Vendor.Paseo_123!App", 8).unwrap();
+    let mui = t.registry.create(MUI_CACHE);
+    mui.set_string(friendly.as_str(), "Paseo Setup").unwrap();
+    mui.set_string(company.as_str(), "Paseo").unwrap();
+    mui.set_string(format!("{setup}.OtherProperty"), "Paseo")
+        .unwrap();
+    store.set_string("Unrelated", exe.as_str()).unwrap();
+    for unrelated in [
+        t.env.folders.desktop.join(installer),
+        t.env.folders.downloads.join("Archive").join(installer),
+        t.env.folders.downloads.join("MyPaseo-Setup.exe"),
+        t.env.folders.downloads.join("PaseoPro-Installer.exe"),
+        t.env.folders.downloads.join("Paseo.exe"),
+        t.env.folders.downloads.join("Paseo-Setup-0..19-x64.exe"),
+        t.env
+            .folders
+            .downloads
+            .join("Paseo-Installer-1.2-Tools.exe"),
+        t.env.folders.user_programs.join(r"Paseo Tools\Paseo.exe"),
+    ] {
+        store.set_u32(unrelated.display().to_string(), 1).unwrap();
+    }
+
+    let leftovers = scan(&t, &snapshot);
+    let values = cache_entries(&leftovers);
+    let store = t.registry.location(COMPAT_STORE);
+    let usage = t.registry.location(APP_SWITCHED);
+    let mui = t.registry.location(MUI_CACHE);
+    let expected = [
+        (&store, exe.as_str(), Confidence::High),
+        (&store, setup.as_str(), Confidence::Low),
+        (&usage, exe.as_str(), Confidence::High),
+        (&mui, friendly.as_str(), Confidence::Low),
+        (&mui, company.as_str(), Confidence::Low),
+    ];
+    assert_eq!(values.len(), expected.len(), "{values:?}");
+    for value in expected {
+        assert!(values.contains(&value), "missing {value:?}");
+    }
+    for shared in [&store, &usage, &mui] {
+        assert!(find_key(&leftovers, shared).is_none());
+    }
+}
+
+#[test]
+fn without_an_install_location_only_owned_references_are_offered() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Tools\Atlas Studio\Uninstall.exe");
+    t.entry("UninstallA", "Target")
+        .string("DisplayName", "Atlas Studio (Preview)")
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let snapshot = ProgramSnapshot::of(&load_programs(&t.env).remove(0), &t.env);
+    assert!(snapshot.install_location.is_none());
+    let other_dir = dir(&t, r"Tools\Atlas Studio\Plugin");
+    let other_exe = t.file(r"Tools\Atlas Studio\Plugin\Uninstall.exe");
+    t.entry("UninstallB", "Other")
+        .string("DisplayName", "Plugin")
+        .string("InstallLocation", &other_dir.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", other_exe.display()));
+
+    let registry = t.registry.create(COMPAT_STORE);
+    let owned = t.path(r"Tools\Atlas Studio\bin\helper.exe");
+    let downloads = &t.env.folders.downloads;
+    let setup = downloads.join("Atlas-Studio-(Preview)-Installer-v2.0-arm64.exe");
+    for path in [
+        &owned,
+        &setup,
+        &downloads.join("Atlas-Studio-Installer-v2.0-arm64.exe"),
+        &t.path(r"Tools\Atlas Studio Pro\bin\helper.exe"),
+        &t.path(r"Tools\Shared\Atlas Studio.exe"),
+        &other_exe,
+    ] {
+        registry.set_u32(path.to_str().unwrap(), 1).unwrap();
+    }
+
+    let leftovers = scan(&t, &snapshot);
+    let values = cache_entries(&leftovers);
+    let key = t.registry.location(COMPAT_STORE);
+    assert_eq!(values.len(), 2, "{values:?}");
+    assert!(values.contains(&(&key, owned.to_str().unwrap(), Confidence::High)));
+    assert!(values.contains(&(&key, setup.to_str().unwrap(), Confidence::Low)));
 }
 
 #[test]
@@ -439,7 +569,12 @@ fn a_shared_install_location_is_not_evidence() {
     let program = load_programs(&t.env).remove(0);
     let snapshot = ProgramSnapshot::of(&program, &t.env);
     let other = t.env.folders.start_menu_programs.join("Other Tool.lnk");
-    shortcut(&other, &t.path(r"Program Files\Other Tool\tool.exe"));
+    let other_target = t.path(r"Program Files\Other Tool\tool.exe");
+    shortcut(&other, &other_target);
+    t.registry
+        .create(COMPAT_STORE)
+        .set_u32(other_target.to_str().unwrap(), 1)
+        .unwrap();
     let key = t.registry.create(r"SoftwareA\Other Tool");
     key.set_string(
         "InstallDir",
@@ -455,6 +590,7 @@ fn a_shared_install_location_is_not_evidence() {
         "another program's shortcut was offered"
     );
     assert!(find_key(&leftovers, &t.registry.location(r"SoftwareA\Other Tool")).is_none());
+    assert!(cache_entries(&leftovers).is_empty());
 }
 
 #[test]

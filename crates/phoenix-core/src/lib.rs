@@ -15,3 +15,4 @@ mod icon;
 mod matching;
 mod paths;
 mod registry;
+mod registry_cache;
