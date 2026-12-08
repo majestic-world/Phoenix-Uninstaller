@@ -63,9 +63,12 @@ impl Shell {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         div()
+            .flex_1()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_2()
             .child(filter_menu(
                 "size-filter",
                 "Tamanho",
@@ -93,6 +96,25 @@ impl Shell {
                 entity,
                 |list, value| list.set_sort(value),
             ))
+            .child(
+                Button::new("refresh-programs")
+                    .outline()
+                    .rounded_full()
+                    .ml_auto()
+                    .px_4()
+                    .label(if self.loading {
+                        "Atualizando…"
+                    } else {
+                        "Atualizar lista"
+                    })
+                    .tooltip("Procurar novamente os programas instalados")
+                    .cursor(action_cursor(!self.loading))
+                    .disabled(self.loading)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reload(cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
