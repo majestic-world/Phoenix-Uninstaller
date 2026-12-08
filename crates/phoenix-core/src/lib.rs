@@ -8,3 +8,4 @@ mod icon;
 pub mod inventory;
 mod paths;
 mod registry;
+pub mod uninstall;

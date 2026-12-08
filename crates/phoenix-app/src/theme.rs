@@ -14,6 +14,7 @@ pub const BORDER: u32 = 0x2e3338;
 pub const FOREGROUND: u32 = 0xe6e8ea;
 pub const MUTED: u32 = 0x9aa1a8;
 pub const DANGER: u32 = 0xe5534b;
+pub const WARNING: u32 = 0xe0a83a;
 
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()

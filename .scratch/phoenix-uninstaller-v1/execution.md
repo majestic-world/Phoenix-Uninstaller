@@ -19,13 +19,13 @@
 | 02 | implemented | (ver commit) | testes inventory + format, janela capturada |
 | 03 | implemented | (ver commit) | testes program_list, janela capturada |
 | 04 | implemented | (ver commit) | testes size_and_icon, janela capturada |
-| 05 | ready-for-agent | | |
+| 05 | implemented | (ver commit) | testes uninstall + flow, fluxo na janela |
 | 06 | ready-for-agent | | |
 | 07 | ready-for-agent | | |
 
 ## Próximo passo
 
-Ticket 05 (04 também liberado).
+Ticket 06.
 
 ## Decisões durante a execução
 

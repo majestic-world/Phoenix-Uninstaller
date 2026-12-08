@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# Test helper for the uninstall integration tests: behaves like an uninstaller
+# that hands off to a child process. Not part of the shipped application.
+[[bin]]
+name = "fake-uninstaller"
+path = "src/bin/fake_uninstaller.rs"
+test = false
+doc = false
+
 [dependencies]
 windows-registry = "0.101"
 

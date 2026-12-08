@@ -83,7 +83,11 @@ fn extracts_a_square_icon_from_an_executable() {
     assert_eq!((icon.width, icon.height), (32, 32));
     assert_eq!(icon.bgra.len(), 32 * 32 * 4);
     assert!(
-        icon.bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0),
+        icon.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] > 0),
         "icon is fully transparent"
     );
 }

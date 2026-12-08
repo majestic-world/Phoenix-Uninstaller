@@ -123,6 +123,8 @@ pub struct KnownFolders {
     pub music: PathBuf,
     pub videos: PathBuf,
     pub windows: PathBuf,
+    /// The user's temporary folder.
+    pub temp: PathBuf,
 }
 
 impl KnownFolders {
@@ -131,7 +133,7 @@ impl KnownFolders {
     }
 
     /// Every known folder; the guard never removes any of them.
-    pub fn all(&self) -> [&PathBuf; 23] {
+    pub fn all(&self) -> [&PathBuf; 24] {
         [
             &self.program_files,
             &self.program_files_x86,
@@ -156,6 +158,7 @@ impl KnownFolders {
             &self.music,
             &self.videos,
             &self.windows,
+            &self.temp,
         ]
     }
 
@@ -184,6 +187,7 @@ impl KnownFolders {
             music: known_folder(&FOLDERID_Music)?,
             videos: known_folder(&FOLDERID_Videos)?,
             windows: known_folder(&FOLDERID_Windows)?,
+            temp: std::env::temp_dir(),
         })
     }
 }

@@ -126,6 +126,7 @@ impl TestEnv {
             music: folder(r"Users\Tester\Music"),
             videos: folder(r"Users\Tester\Videos"),
             windows: folder("Windows"),
+            temp: folder(r"Users\Tester\AppData\Local\Temp"),
         };
         let env = Environment {
             uninstall_roots: vec![

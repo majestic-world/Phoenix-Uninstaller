@@ -7,6 +7,27 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use phoenix_core::elevation::{self, RelaunchOutcome};
 
+// Icons the default component set does not include.
+assets::icon_assets!(ExtraIcons, [Trash]);
+
+/// The component library's default icons plus `ExtraIcons`.
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut names = ExtraIcons.list(path)?;
+        names.extend(assets::Assets.list(path)?);
+        Ok(names)
+    }
+}
+
 /// Release builds always run elevated: uninstallers and leftovers under HKLM and
 /// Program Files need it. Debug builds run as the invoking user so `cargo run`
 /// works from a normal terminal while developing.
@@ -27,7 +48,7 @@ fn main() {
     if !ensure_elevated() {
         return;
     }
-    application().with_assets(assets::Assets).run(|cx| {
+    application().with_assets(AppAssets).run(|cx| {
         init(cx);
         theme::apply(cx);
         let options = WindowOptions {

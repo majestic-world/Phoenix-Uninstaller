@@ -132,10 +132,22 @@ pub fn load_programs(env: &Environment) -> Vec<InstalledProgram> {
     programs
 }
 
-/// Size of the install folder, or `None` when it does not exist or is shared:
-/// a drive root, a known folder or a parent of one (seen in broken entries
-/// whose `InstallLocation` is `C:\Program Files`).
+/// Size of the install folder, or `None` when it does not exist or is shared.
 pub fn compute_size(program: &InstalledProgram, env: &Environment) -> Option<Size> {
+    let location = dedicated_install_folder(program, env)?;
+    Some(Size {
+        bytes: paths::directory_size(location),
+        source: SizeSource::Computed,
+    })
+}
+
+/// The install folder when it exists and belongs to this program alone: not a
+/// drive root, a known folder or a parent of one (seen in broken entries whose
+/// `InstallLocation` is `C:\Program Files`).
+pub(crate) fn dedicated_install_folder<'a>(
+    program: &'a InstalledProgram,
+    env: &Environment,
+) -> Option<&'a Path> {
     let location = program.install_location.as_deref()?;
     let normalized = paths::normalize(location);
     let shared = paths::is_drive_root(&normalized)
@@ -144,13 +156,7 @@ pub fn compute_size(program: &InstalledProgram, env: &Environment) -> Option<Siz
             .all()
             .iter()
             .any(|folder| paths::is_within(&paths::normalize(folder), &normalized));
-    if shared || !location.is_dir() {
-        return None;
-    }
-    Some(Size {
-        bytes: paths::directory_size(location),
-        source: SizeSource::Computed,
-    })
+    (!shared && location.is_dir()).then_some(location)
 }
 
 /// Whether an uninstall entry still exists.
@@ -305,9 +311,12 @@ fn resolve_bare(program: &str, env: &Environment) -> PathBuf {
 }
 
 fn find_guid(text: &str) -> Option<String> {
-    let start = text.find('{')?;
-    let candidate = text.get(start..start + 38)?;
-    is_guid(candidate).then(|| candidate.to_uppercase())
+    guid(text.get(text.find('{')?..)?.get(..38)?)
+}
+
+/// `text` as an uppercase product code when it is a braced GUID.
+pub(crate) fn guid(text: &str) -> Option<String> {
+    is_guid(text).then(|| text.to_uppercase())
 }
 
 fn is_guid(text: &str) -> bool {
