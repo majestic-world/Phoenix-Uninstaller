@@ -7,6 +7,7 @@ pub mod env;
 pub mod guard;
 pub mod inventory;
 pub mod leftovers;
+pub mod removal;
 pub mod uninstall;
 
 mod com;

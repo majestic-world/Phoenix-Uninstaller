@@ -1,0 +1,221 @@
+mod common;
+
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::TestEnv;
+use phoenix_core::env::RegistryLocation;
+use phoenix_core::guard::Refusal;
+use phoenix_core::inventory::{ProgramId, load_programs};
+use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
+use phoenix_core::removal::{RemovalResult, remove_leftovers};
+
+fn path_leftover(path: &Path, kind: LeftoverKind) -> Leftover {
+    Leftover {
+        program: ProgramId::new("gone"),
+        kind,
+        location: Location::Path(path.to_path_buf()),
+        confidence: Confidence::High,
+        reason: Reason::NameMatches,
+        size: None,
+    }
+}
+
+fn key_leftover(key: RegistryLocation) -> Leftover {
+    Leftover {
+        program: ProgramId::new("gone"),
+        kind: LeftoverKind::RegistryKey,
+        location: Location::Registry(key),
+        confidence: Confidence::High,
+        reason: Reason::NameMatches,
+        size: None,
+    }
+}
+
+fn remove(t: &TestEnv, items: &[Leftover]) -> phoenix_core::removal::RemovalReport {
+    remove_leftovers(items, &load_programs(&t.env), &t.env)
+}
+
+fn dir_with_file(t: &TestEnv, relative: &str) -> PathBuf {
+    t.file(&format!(r"{relative}\data.txt"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn removes_only_the_selected_files_and_folders() {
+    let t = TestEnv::new();
+    let folder = dir_with_file(&t, r"Users\Tester\AppData\Roaming\Gone App");
+    let file = t.file(r"ProgramData\gone-app.ini");
+    let kept = dir_with_file(&t, r"Users\Tester\AppData\Roaming\Gone App Sibling");
+
+    let report = remove(
+        &t,
+        &[
+            path_leftover(&folder, LeftoverKind::Folder),
+            path_leftover(&file, LeftoverKind::File),
+        ],
+    );
+
+    let results: Vec<&RemovalResult> = report.items.iter().map(|(_, result)| result).collect();
+    assert_eq!(results, [&RemovalResult::Removed, &RemovalResult::Removed]);
+    assert!(!folder.exists() && !file.exists());
+    assert!(kept.join("data.txt").exists());
+}
+
+#[test]
+fn a_junction_is_removed_as_a_link_and_its_target_is_kept() {
+    let t = TestEnv::new();
+    let target = dir_with_file(&t, r"Users\Tester\Documents\Real Data");
+    let link = t.path(r"Users\Tester\AppData\Local\Gone App Link");
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let report = remove(&t, &[path_leftover(&link, LeftoverKind::Folder)]);
+
+    assert_eq!(report.items[0].1, RemovalResult::Removed);
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "link still exists"
+    );
+    assert!(
+        target.join("data.txt").exists(),
+        "the junction target was deleted"
+    );
+}
+
+#[test]
+fn items_already_gone_are_reported_as_such() {
+    let t = TestEnv::new();
+
+    let report = remove(
+        &t,
+        &[
+            path_leftover(&t.path(r"ProgramData\never-existed"), LeftoverKind::Folder),
+            key_leftover(t.registry.location(r"SoftwareA\NeverExisted")),
+        ],
+    );
+
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|(_, result)| *result == RemovalResult::AlreadyGone)
+    );
+}
+
+#[test]
+fn each_item_is_checked_again_by_the_guard() {
+    let t = TestEnv::new();
+    let install = dir_with_file(&t, r"Program Files\Now Installed");
+    let exe = t.file(r"Program Files\Now Installed\u.exe");
+    t.entry("UninstallA", "NowInstalled")
+        .string("DisplayName", "Now Installed")
+        .string("InstallLocation", &install.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let roaming = t.env.folders.roaming_app_data.clone();
+    t.registry.create(r"SoftwareA\Microsoft");
+
+    let report = remove(
+        &t,
+        &[
+            path_leftover(&install, LeftoverKind::Folder),
+            path_leftover(&roaming, LeftoverKind::Folder),
+            key_leftover(t.registry.location(r"SoftwareA\Microsoft")),
+        ],
+    );
+
+    let results: Vec<&RemovalResult> = report.items.iter().map(|(_, result)| result).collect();
+    assert_eq!(
+        results,
+        [
+            &RemovalResult::Refused(Refusal::OtherProgram),
+            &RemovalResult::Refused(Refusal::KnownFolder),
+            &RemovalResult::Refused(Refusal::ProtectedKey),
+        ]
+    );
+    assert!(install.join("data.txt").exists() && roaming.exists());
+}
+
+#[test]
+fn registry_keys_are_backed_up_before_they_are_deleted() {
+    let t = TestEnv::new();
+    let key = t.registry.create(r"SoftwareA\Gone Vendor\Gone App");
+    key.set_string("Marker", "phoenix-backup-check").unwrap();
+    drop(key);
+
+    let report = remove(
+        &t,
+        &[key_leftover(
+            t.registry.location(r"SoftwareA\Gone Vendor\Gone App"),
+        )],
+    );
+
+    assert_eq!(report.items[0].1, RemovalResult::Removed);
+    assert!(!t.registry.exists(r"SoftwareA\Gone Vendor\Gone App"));
+    assert!(
+        t.registry.exists(r"SoftwareA\Gone Vendor"),
+        "removed more than the selected key"
+    );
+    let backups = report.backup_folder.expect("backup folder");
+    assert!(backups.starts_with(&t.env.backup_dir));
+    let backup = std::fs::read_dir(&backups)
+        .unwrap()
+        .next()
+        .expect("a .reg file")
+        .unwrap()
+        .path();
+    assert_eq!(backup.extension().unwrap(), "reg");
+    let bytes = std::fs::read(&backup).unwrap();
+    let text = String::from_utf16_lossy(
+        &bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        text.contains("phoenix-backup-check"),
+        "backup misses the key values: {text}"
+    );
+}
+
+#[test]
+fn a_failure_does_not_stop_the_other_removals() {
+    let t = TestEnv::new();
+    let locked = t.file(r"ProgramData\locked.dat");
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    let free = t.file(r"ProgramData\free.dat");
+
+    let report = remove(
+        &t,
+        &[
+            path_leftover(&locked, LeftoverKind::File),
+            path_leftover(&free, LeftoverKind::File),
+        ],
+    );
+
+    assert!(
+        matches!(report.items[0].1, RemovalResult::Failed(_)),
+        "{:?}",
+        report.items[0].1
+    );
+    assert_eq!(report.items[1].1, RemovalResult::Removed);
+    assert!(locked.exists() && !free.exists());
+    assert_eq!(
+        report.backup_folder, None,
+        "no backup folder without registry removals"
+    );
+}

@@ -7,7 +7,7 @@ use phoenix_app::flow::{ItemStatus, QueueItem, Screen};
 use phoenix_app::format::plural;
 use phoenix_core::inventory::InstalledProgram;
 
-use super::{Shell, modal};
+use super::{Shell, card, modal};
 use crate::theme::{self, color};
 
 impl Shell {
@@ -210,17 +210,4 @@ fn action(
         .small()
         .label(label)
         .on_click(handler)
-}
-
-/// A dialog card.
-fn card() -> Div {
-    div()
-        .p_6()
-        .rounded(px(12.))
-        .bg(color(theme::SURFACE))
-        .border_1()
-        .border_color(color(theme::BORDER))
-        .flex()
-        .flex_col()
-        .gap_4()
 }

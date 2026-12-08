@@ -51,6 +51,16 @@ impl TestRegistry {
 impl Drop for TestRegistry {
     fn drop(&mut self) {
         let _ = CURRENT_USER.remove_tree(&self.path);
+        // Remove the shared parent once the last test is done; RegDeleteKeyW
+        // refuses while another test still has a subtree there.
+        let parent = windows::core::HSTRING::from(TEST_ROOT);
+        // SAFETY: plain call with a borrowed, NUL-terminated string.
+        let _ = unsafe {
+            windows::Win32::System::Registry::RegDeleteKeyW(
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                &parent,
+            )
+        };
     }
 }
 

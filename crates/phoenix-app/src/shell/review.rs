@@ -5,16 +5,18 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::*;
 use phoenix_app::flow::{Review, confidence_label, kind_label, location_label, reason_label};
-use phoenix_app::format::format_size;
+use phoenix_app::format::{format_size, plural};
 use phoenix_core::leftovers::{Confidence, LeftoverKind};
 
-use super::{Shell, centered_message};
+use super::{Shell, card, centered_message, modal};
 use crate::theme::{self, color};
 
 impl Shell {
+    /// `removing`: the selected items are being removed; the screen is read-only.
     pub(super) fn render_review(
         &self,
         review: &Review,
+        removing: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let title = if review.scanning() {
@@ -22,7 +24,9 @@ impl Shell {
         } else {
             "Restos encontrados"
         };
-        let body = if review.scanning() {
+        let body = if removing {
+            centered_message("Removendo os itens selecionados…")
+        } else if review.scanning() {
             centered_message("Procurando pastas, chaves de registro e atalhos deixados para trás…")
         } else if review.is_empty() {
             centered_message("Nenhum resto encontrado.")
@@ -48,7 +52,7 @@ impl Shell {
                     .bg(color(theme::SURFACE))
                     .child(body),
             )
-            .child(self.render_review_footer(review, cx))
+            .child(self.render_review_footer(review, removing, cx))
     }
 
     fn render_leftovers(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
@@ -188,8 +192,13 @@ impl Shell {
             )
     }
 
-    fn render_review_footer(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = !review.scanning();
+    fn render_review_footer(
+        &self,
+        review: &Review,
+        removing: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ready = !review.scanning() && !removing;
         div()
             .flex()
             .items_center()
@@ -224,7 +233,69 @@ impl Shell {
                     .large()
                     .label(review.remove_label())
                     .disabled(!review.can_remove())
+                    .on_click(cx.listener(|this, _, _, cx| this.request_removal(cx)))
             }))
+    }
+}
+
+impl Shell {
+    pub(super) fn render_confirm_removal(
+        &self,
+        review: &Review,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = review.selected_count();
+        let title = format!("Remover {}?", plural(count, "item", "itens"));
+        let mut indices: Vec<usize> = (0..review.len())
+            .filter(|&index| review.is_selected(index))
+            .collect();
+        indices.sort_unstable();
+        modal(
+            card()
+                .w(px(620.))
+                .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
+                .child(div().text_sm().text_color(color(theme::MUTED)).child(
+                    "Arquivos e pastas vão para a Lixeira. Chaves do registro são salvas em um \
+                     arquivo .reg antes de serem apagadas. Cada item é verificado de novo antes da remoção.",
+                ))
+                .child(
+                    div()
+                        .id("confirm-removal-list")
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(indices.into_iter().map(|index| {
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.))
+                                .bg(color(theme::ROW))
+                                .text_sm()
+                                .truncate()
+                                .child(location_label(&review.leftover(index).location))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_3()
+                        .child(
+                            Button::new("removal-cancel")
+                                .outline()
+                                .label("Cancelar")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                        )
+                        .child(
+                            Button::new("removal-confirm")
+                                .primary()
+                                .label("Remover")
+                                .on_click(cx.listener(|this, _, _, cx| this.confirm_removal(cx))),
+                        ),
+                ),
+        )
     }
 }
 

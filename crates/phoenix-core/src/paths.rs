@@ -70,6 +70,14 @@ pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Whether the entry is a directory by its attributes. Unlike `Metadata::is_dir`,
+/// this is also true for directory junctions and directory symlinks.
+pub(crate) fn has_directory_attribute(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
 /// Total size of the files below `path`, never entering reparse points.
 pub(crate) fn directory_size(path: &Path) -> u64 {
     let mut total = 0;

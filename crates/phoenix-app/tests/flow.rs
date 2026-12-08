@@ -395,3 +395,118 @@ mod review {
         assert!(matches!(flow.screen(), Screen::Programs));
     }
 }
+
+mod removal {
+    use super::*;
+    use phoenix_app::flow::{report_summary, result_label};
+    use phoenix_core::guard::Refusal;
+    use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
+    use phoenix_core::removal::{RemovalReport, RemovalResult};
+    use std::path::PathBuf;
+
+    fn leftover(path: &str) -> Leftover {
+        Leftover {
+            program: ProgramId::new("A"),
+            kind: LeftoverKind::Folder,
+            location: Location::Path(PathBuf::from(path)),
+            confidence: Confidence::High,
+            reason: Reason::NameMatches,
+            size: None,
+        }
+    }
+
+    fn reviewing(paths: &[&str]) -> Flow {
+        let mut flow = queue(&["A"]);
+        run_next(
+            &mut flow,
+            UninstallOutcome::Removed {
+                reboot_required: false,
+            },
+        );
+        flow.begin_scan();
+        flow.scan_finished(paths.iter().map(|path| leftover(path)).collect());
+        flow
+    }
+
+    #[test]
+    fn removal_needs_a_selection_and_a_confirmation() {
+        let mut flow = reviewing(&[r"C:\a", r"C:\b", r"C:\c"]);
+        flow.request_removal();
+        assert!(
+            matches!(flow.screen(), Screen::Review(_)),
+            "asked to remove nothing"
+        );
+
+        let review = flow.review_mut().unwrap();
+        review.toggle(2);
+        review.toggle(0);
+        flow.request_removal();
+        assert!(matches!(flow.screen(), Screen::ConfirmRemoval(_)));
+
+        flow.cancel();
+        let Screen::Review(review) = flow.screen() else {
+            panic!("cancel left the review")
+        };
+        assert_eq!(review.selected_count(), 2, "cancel lost the selection");
+
+        flow.request_removal();
+        let selected = flow.confirm_removal();
+        let paths: Vec<String> = selected
+            .iter()
+            .map(|l| phoenix_app::flow::location_label(&l.location))
+            .collect();
+        assert_eq!(paths, [r"C:\a", r"C:\c"]);
+        assert!(matches!(flow.screen(), Screen::Removing(_)));
+        assert!(flow.confirm_removal().is_empty(), "confirmed twice");
+    }
+
+    #[test]
+    fn the_report_ends_the_flow() {
+        let mut flow = reviewing(&[r"C:\a"]);
+        flow.review_mut().unwrap().toggle(0);
+        flow.request_removal();
+        let selected = flow.confirm_removal();
+
+        flow.removal_finished(RemovalReport {
+            items: vec![(selected[0].clone(), RemovalResult::Removed)],
+            backup_folder: None,
+        });
+        assert!(matches!(flow.screen(), Screen::Report(_)));
+
+        flow.finish();
+        assert!(matches!(flow.screen(), Screen::Programs));
+    }
+
+    #[test]
+    fn the_report_summary_is_inflected_by_quantity() {
+        let item = leftover(r"C:\a");
+        let report = RemovalReport {
+            items: vec![
+                (item.clone(), RemovalResult::Removed),
+                (item.clone(), RemovalResult::Removed),
+                (item.clone(), RemovalResult::AlreadyGone),
+                (item.clone(), RemovalResult::Refused(Refusal::OtherProgram)),
+                (item.clone(), RemovalResult::Failed("em uso".into())),
+            ],
+            backup_folder: None,
+        };
+
+        assert_eq!(
+            report_summary(&report),
+            [
+                "2 itens removidos",
+                "1 item já não existia",
+                "1 item recusado pela proteção",
+                "1 item falhou"
+            ]
+        );
+        assert_eq!(
+            result_label(&RemovalResult::Refused(Refusal::OtherProgram)),
+            "Recusado: pertence a outro programa instalado"
+        );
+        assert_eq!(
+            result_label(&RemovalResult::Failed("em uso".into())),
+            "Falhou: em uso"
+        );
+    }
+}

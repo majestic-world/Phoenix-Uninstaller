@@ -2,6 +2,7 @@
 
 mod programs;
 mod queue;
+mod report;
 mod review;
 
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,7 @@ use phoenix_core::inventory::{
     IconImage, IconSource, InstalledProgram, compute_size, is_registered, load_icon, load_programs,
 };
 use phoenix_core::leftovers::scan_leftovers;
+use phoenix_core::removal::remove_leftovers;
 use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, uninstall};
 
 use crate::theme::{self, color};
@@ -224,6 +226,32 @@ impl Shell {
         .detach();
     }
 
+    fn request_removal(&mut self, cx: &mut Context<Self>) {
+        self.flow.request_removal();
+        cx.notify();
+    }
+
+    fn confirm_removal(&mut self, cx: &mut Context<Self>) {
+        let Some(env) = self.env.clone() else { return };
+        let selected = self.flow.confirm_removal();
+        if selected.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { remove_leftovers(&selected, &load_programs(&env), &env) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.flow.removal_finished(report);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn finish_current(&mut self) {
         self.finish.finish();
     }
@@ -321,10 +349,15 @@ impl Render for Shell {
                 self.render_programs(cx).into_any_element()
             }
             Screen::Queue(_) => self.render_queue(cx).into_any_element(),
-            Screen::Review(review) => self.render_review(review, cx).into_any_element(),
+            Screen::Review(review) | Screen::ConfirmRemoval(review) => {
+                self.render_review(review, false, cx).into_any_element()
+            }
+            Screen::Removing(review) => self.render_review(review, true, cx).into_any_element(),
+            Screen::Report(report) => self.render_report(report, cx).into_any_element(),
         };
         let overlay = match self.flow.screen() {
             Screen::ConfirmUninstall(programs) => Some(self.render_confirm_uninstall(programs, cx)),
+            Screen::ConfirmRemoval(review) => Some(self.render_confirm_removal(review, cx)),
             _ => None,
         };
         div()
@@ -345,7 +378,7 @@ fn render_image(icon: IconImage) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
-fn centered_message(text: impl Into<SharedString>) -> AnyElement {
+pub(super) fn centered_message(text: impl Into<SharedString>) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -357,7 +390,7 @@ fn centered_message(text: impl Into<SharedString>) -> AnyElement {
 }
 
 /// A dimmed layer over the window with a centered card; blocks clicks below it.
-fn modal(card: impl IntoElement) -> AnyElement {
+pub(super) fn modal(card: impl IntoElement) -> AnyElement {
     div()
         .id("modal")
         .absolute()
@@ -369,4 +402,17 @@ fn modal(card: impl IntoElement) -> AnyElement {
         .bg(gpui_kit::hsla(0., 0., 0., 0.6))
         .child(card)
         .into_any_element()
+}
+
+/// A dialog card.
+pub(super) fn card() -> Div {
+    div()
+        .p_6()
+        .rounded(px(12.))
+        .bg(color(theme::SURFACE))
+        .border_1()
+        .border_color(color(theme::BORDER))
+        .flex()
+        .flex_col()
+        .gap_4()
 }

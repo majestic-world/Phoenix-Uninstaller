@@ -3,8 +3,12 @@
 
 use std::collections::HashSet;
 
+use crate::format::plural;
+
+use phoenix_core::guard::Refusal;
 use phoenix_core::inventory::InstalledProgram;
 use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
+use phoenix_core::removal::{RemovalReport, RemovalResult};
 use phoenix_core::uninstall::{ProgramSnapshot, UninstallOutcome};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +104,10 @@ impl Review {
         self.leftovers.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.leftovers.len()
+    }
+
     pub fn leftover(&self, index: usize) -> &Leftover {
         &self.leftovers[index]
     }
@@ -159,6 +167,16 @@ impl Review {
         !self.selected.is_empty()
     }
 
+    /// The selected leftovers in review order.
+    fn selected_leftovers(&self) -> Vec<Leftover> {
+        let mut indices: Vec<usize> = self.selected.iter().copied().collect();
+        indices.sort_unstable();
+        indices
+            .into_iter()
+            .map(|index| self.leftovers[index].clone())
+            .collect()
+    }
+
     pub fn remove_label(&self) -> String {
         match self.selected.len() {
             0 => "Remover selecionados".to_owned(),
@@ -173,6 +191,10 @@ pub enum Screen {
     ConfirmUninstall(Vec<InstalledProgram>),
     Queue(Vec<QueueItem>),
     Review(Review),
+    /// "Remover selecionados" asked for; the review stays underneath.
+    ConfirmRemoval(Review),
+    Removing(Review),
+    Report(RemovalReport),
 }
 
 #[derive(Debug)]
@@ -206,8 +228,10 @@ impl Flow {
 
     /// Closes a confirmation without doing anything.
     pub fn cancel(&mut self) {
-        if matches!(self.screen, Screen::ConfirmUninstall(_)) {
-            self.screen = Screen::Programs;
+        match std::mem::replace(&mut self.screen, Screen::Programs) {
+            Screen::ConfirmUninstall(_) => {}
+            Screen::ConfirmRemoval(review) => self.screen = Screen::Review(review),
+            other => self.screen = other,
         }
     }
 
@@ -325,6 +349,36 @@ impl Flow {
         }
     }
 
+    /// Asks for confirmation before removing the selected leftovers.
+    pub fn request_removal(&mut self) {
+        if matches!(&self.screen, Screen::Review(review) if review.can_remove())
+            && let Screen::Review(review) = std::mem::replace(&mut self.screen, Screen::Programs)
+        {
+            self.screen = Screen::ConfirmRemoval(review);
+        }
+    }
+
+    /// Returns the leftovers to remove; empty unless a removal was being confirmed.
+    pub fn confirm_removal(&mut self) -> Vec<Leftover> {
+        match std::mem::replace(&mut self.screen, Screen::Programs) {
+            Screen::ConfirmRemoval(review) => {
+                let selected = review.selected_leftovers();
+                self.screen = Screen::Removing(review);
+                selected
+            }
+            other => {
+                self.screen = other;
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn removal_finished(&mut self, report: RemovalReport) {
+        if matches!(self.screen, Screen::Removing(_)) {
+            self.screen = Screen::Report(report);
+        }
+    }
+
     pub fn review_mut(&mut self) -> Option<&mut Review> {
         match &mut self.screen {
             Screen::Review(review) => Some(review),
@@ -337,6 +391,7 @@ impl Flow {
         let over = match &self.screen {
             Screen::Queue(_) => self.queue_complete(),
             Screen::Review(review) => !review.scanning,
+            Screen::Report(_) => true,
             _ => false,
         };
         if over {
@@ -387,4 +442,61 @@ pub fn location_label(location: &Location) -> String {
         Location::Path(path) => path.display().to_string(),
         Location::Registry(key) => key.to_string(),
     }
+}
+
+pub fn refusal_label(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::DriveRoot => "raiz de unidade",
+        Refusal::SystemFolder => "pasta do Windows",
+        Refusal::KnownFolder => "pasta do sistema ou do usuário",
+        Refusal::ContainsKnownFolder => "contém uma pasta do sistema ou do usuário",
+        Refusal::OtherProgram => "pertence a outro programa instalado",
+        Refusal::ProtectedKey => "chave protegida do registro",
+    }
+}
+
+pub fn result_label(result: &RemovalResult) -> String {
+    match result {
+        RemovalResult::Removed => "Removido".to_owned(),
+        RemovalResult::AlreadyGone => "Já não existia".to_owned(),
+        RemovalResult::Refused(refusal) => format!("Recusado: {}", refusal_label(*refusal)),
+        RemovalResult::Failed(reason) => format!("Falhou: {reason}"),
+    }
+}
+
+/// One line per non-empty outcome, inflected by quantity.
+pub fn report_summary(report: &RemovalReport) -> Vec<String> {
+    let count = |wanted: fn(&RemovalResult) -> bool| {
+        report
+            .items
+            .iter()
+            .filter(|(_, result)| wanted(result))
+            .count()
+    };
+    [
+        (
+            count(|r| *r == RemovalResult::Removed),
+            "item removido",
+            "itens removidos",
+        ),
+        (
+            count(|r| *r == RemovalResult::AlreadyGone),
+            "item já não existia",
+            "itens já não existiam",
+        ),
+        (
+            count(|r| matches!(r, RemovalResult::Refused(_))),
+            "item recusado pela proteção",
+            "itens recusados pela proteção",
+        ),
+        (
+            count(|r| matches!(r, RemovalResult::Failed(_))),
+            "item falhou",
+            "itens falharam",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _, _)| *count > 0)
+    .map(|(count, singular, many)| plural(count, singular, many))
+    .collect()
 }

@@ -21,11 +21,11 @@
 | 04 | implemented | (ver commit) | testes size_and_icon, janela capturada |
 | 05 | implemented | (ver commit) | testes uninstall + flow, fluxo na janela |
 | 06 | implemented | (ver commit) | testes guard + leftovers + flow, revisão na janela |
-| 07 | ready-for-agent | | |
+| 07 | implemented | (ver commit) | testes removal + flow, fluxo completo na janela |
 
 ## Próximo passo
 
-Ticket 07.
+Validação integrada e revisão final (code-review desde base_sha).
 
 ## Decisões durante a execução
 
