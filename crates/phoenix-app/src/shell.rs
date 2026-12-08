@@ -1,5 +1,6 @@
 //! Root view: title bar and the programs screen.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -12,11 +13,15 @@ use phoenix_app::format::{format_date, format_size, or_dash};
 use phoenix_app::model::{DateFilter, ProgramList, SizeFilter, SortOrder};
 use phoenix_core::date::Date;
 use phoenix_core::env::Environment;
-use phoenix_core::inventory::{InstalledProgram, load_programs};
+use phoenix_core::inventory::{
+    IconImage, IconSource, InstalledProgram, compute_size, load_icon, load_programs,
+};
 
 use crate::theme::{self, color};
 
 const ROW_HEIGHT: f32 = 50.;
+/// Icons are extracted larger than drawn so they stay crisp on scaled displays.
+const ICON_PIXELS: u32 = 48;
 
 pub struct Shell {
     env: Option<Arc<Environment>>,
@@ -24,6 +29,9 @@ pub struct Shell {
     loading: bool,
     error: Option<SharedString>,
     search: Entity<InputState>,
+    icons: HashMap<IconSource, Option<Arc<RenderImage>>>,
+    /// Icon and size loading for the current inventory; dropping it cancels the work.
+    background: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -45,6 +53,8 @@ impl Shell {
             loading: true,
             error: None,
             search,
+            icons: HashMap::new(),
+            background: None,
             _subscriptions: vec![subscription],
         };
         shell.reload(cx);
@@ -73,6 +83,7 @@ impl Shell {
                         this.env = Some(env);
                         this.list.set_programs(programs, Date::today());
                         this.error = None;
+                        this.load_details(cx);
                     }
                     Err(error) => this.error = Some(error.into()),
                 }
@@ -81,6 +92,55 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// Loads icons, then replaces estimated sizes with computed ones, one program at a time.
+    fn load_details(&mut self, cx: &mut Context<Self>) {
+        let Some(env) = self.env.clone() else { return };
+        let programs = self.list.programs().to_vec();
+        let sources: HashSet<IconSource> = programs
+            .iter()
+            .filter_map(|program| program.icon.clone())
+            .filter(|source| !self.icons.contains_key(source))
+            .collect();
+        self.background = Some(cx.spawn(async move |this, cx| {
+            let icons = cx
+                .background_executor()
+                .spawn(async move {
+                    sources
+                        .into_iter()
+                        .map(|source| {
+                            let image = load_icon(&source, ICON_PIXELS).and_then(render_image);
+                            (source, image)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let updated = this.update(cx, |this, cx| {
+                this.icons.extend(icons);
+                cx.notify();
+            });
+            if updated.is_err() {
+                return;
+            }
+            for program in programs {
+                let env = env.clone();
+                let size = cx
+                    .background_executor()
+                    .spawn(
+                        async move { compute_size(&program, &env).map(|size| (program.id, size)) },
+                    )
+                    .await;
+                let Some((id, size)) = size else { continue };
+                let updated = this.update(cx, |this, cx| {
+                    this.list.set_size(&id, size);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     fn render_title_bar(&self) -> impl IntoElement {
@@ -207,6 +267,7 @@ impl Shell {
                         .checked(selected)
                         .on_click(check),
                 )
+                .child(self.render_icon(program))
                 .child(
                     div()
                         .flex_1()
@@ -220,6 +281,27 @@ impl Shell {
                 )))
                 .child(value_cell(or_dash(program.install_date, format_date))),
         )
+    }
+
+    fn render_icon(&self, program: &InstalledProgram) -> AnyElement {
+        let image = program
+            .icon
+            .as_ref()
+            .and_then(|source| self.icons.get(source))
+            .cloned()
+            .flatten();
+        match image {
+            Some(image) => img(image).size(px(24.)).flex_none().into_any_element(),
+            None => div()
+                .size(px(24.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(color(theme::MUTED))
+                .child(Icon::new(IconName::File))
+                .into_any_element(),
+        }
     }
 
     fn render_side_panel(&self) -> impl IntoElement {
@@ -326,6 +408,11 @@ fn filter_menu<T: Copy + PartialEq + 'static>(
                 )
             })
         })
+}
+
+fn render_image(icon: IconImage) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(icon.width, icon.height, icon.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 fn value_cell(text: String) -> Div {

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use windows_registry::Key;
 
+pub use crate::icon::{IconImage, load_icon};
+
 use crate::date::Date;
 use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
 use crate::{paths, registry};
@@ -128,6 +130,27 @@ pub fn load_programs(env: &Environment) -> Vec<InstalledProgram> {
         }
     }
     programs
+}
+
+/// Size of the install folder, or `None` when it does not exist or is shared:
+/// a drive root, a known folder or a parent of one (seen in broken entries
+/// whose `InstallLocation` is `C:\Program Files`).
+pub fn compute_size(program: &InstalledProgram, env: &Environment) -> Option<Size> {
+    let location = program.install_location.as_deref()?;
+    let normalized = paths::normalize(location);
+    let shared = paths::is_drive_root(&normalized)
+        || env
+            .folders
+            .all()
+            .iter()
+            .any(|folder| paths::is_within(&paths::normalize(folder), &normalized));
+    if shared || !location.is_dir() {
+        return None;
+    }
+    Some(Size {
+        bytes: paths::directory_size(location),
+        source: SizeSource::Computed,
+    })
 }
 
 /// Whether an uninstall entry still exists.

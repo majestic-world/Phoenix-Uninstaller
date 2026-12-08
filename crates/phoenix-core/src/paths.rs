@@ -1,6 +1,6 @@
 //! Path helpers: environment expansion and normalized comparison.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::core::PCWSTR;
@@ -35,4 +35,62 @@ pub(crate) fn clean(value: &str) -> PathBuf {
         return PathBuf::from(format!("{trimmed}\\"));
     }
     PathBuf::from(trimmed)
+}
+
+/// Lowercase, backslash-separated, without `\\?\` prefix or trailing separator.
+pub(crate) fn normalize(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_owned();
+    }
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+/// Whether normalized `path` equals normalized `base` or lies below it.
+pub(crate) fn is_within(path: &str, base: &str) -> bool {
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('\\') || base.ends_with('\\'))
+}
+
+/// Whether normalized `path` is a drive root such as `c:\`.
+pub(crate) fn is_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() == 2 || (bytes.len() == 3 && bytes[2] == b'\\')) && bytes[1] == b':'
+}
+
+/// Whether the file or folder is a reparse point (junction, symlink, ...).
+pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Total size of the files below `path`, never entering reparse points.
+pub(crate) fn directory_size(path: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if is_reparse_point(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total += metadata.len();
+            }
+        }
+    }
+    total
 }

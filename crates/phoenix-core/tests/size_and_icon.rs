@@ -1,0 +1,106 @@
+mod common;
+
+use std::process::Command;
+
+use common::TestEnv;
+use phoenix_core::inventory::{IconSource, SizeSource, compute_size, load_icon, load_programs};
+
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("run mklink");
+    assert!(status.status.success(), "mklink failed: {status:?}");
+}
+
+#[test]
+fn computed_size_sums_the_install_folder_without_following_junctions() {
+    let t = TestEnv::new();
+    let install = t.path(r"Program Files\Sized");
+    std::fs::create_dir_all(install.join(r"bin\deep")).unwrap();
+    std::fs::write(install.join("a.dat"), vec![0u8; 10]).unwrap();
+    std::fs::write(install.join(r"bin\deep\b.dat"), vec![0u8; 20]).unwrap();
+    let outside = t.path("Outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("big.dat"), vec![0u8; 1000]).unwrap();
+    junction(&install.join("linked"), &outside);
+    let exe = t.file(r"Program Files\Sized\bin\u.exe");
+    t.entry("UninstallA", "Sized")
+        .string("DisplayName", "Sized")
+        .string("InstallLocation", &install.display().to_string())
+        .dword("EstimatedSize", 999)
+        .string("UninstallString", &format!("\"{}\"", exe.display()));
+    let program = load_programs(&t.env).remove(0);
+
+    let size = compute_size(&program, &t.env).expect("computed size");
+
+    assert_eq!(size.bytes, 10 + 20 + 1);
+    assert_eq!(size.source, SizeSource::Computed);
+}
+
+#[test]
+fn no_computed_size_for_a_missing_or_shared_install_folder() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Program Files\X\u.exe");
+    let command = format!("\"{}\"", exe.display());
+    t.entry("UninstallA", "Gone")
+        .string("DisplayName", "Gone")
+        .string(
+            "InstallLocation",
+            &t.path(r"Program Files\Gone").display().to_string(),
+        )
+        .string("UninstallString", &command);
+    t.entry("UninstallA", "Shared")
+        .string("DisplayName", "Shared")
+        .string(
+            "InstallLocation",
+            &t.env.folders.program_files.display().to_string(),
+        )
+        .string("UninstallString", &command);
+
+    for program in load_programs(&t.env) {
+        assert_eq!(compute_size(&program, &t.env), None, "{}", program.name);
+    }
+}
+
+#[test]
+fn extracts_a_square_icon_from_an_executable() {
+    let notepad = std::env::var("SystemRoot")
+        .map(|root| format!(r"{root}\System32\notepad.exe"))
+        .unwrap();
+
+    let icon = load_icon(
+        &IconSource {
+            path: notepad.into(),
+            index: 0,
+        },
+        32,
+    )
+    .expect("notepad icon");
+
+    assert_eq!((icon.width, icon.height), (32, 32));
+    assert_eq!(icon.bgra.len(), 32 * 32 * 4);
+    assert!(
+        icon.bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0),
+        "icon is fully transparent"
+    );
+}
+
+#[test]
+fn no_icon_for_a_file_without_icons() {
+    let t = TestEnv::new();
+    let plain = t.file(r"Program Files\X\data.bin");
+
+    assert!(
+        load_icon(
+            &IconSource {
+                path: plain,
+                index: 0
+            },
+            32
+        )
+        .is_none()
+    );
+}

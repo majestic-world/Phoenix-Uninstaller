@@ -4,6 +4,7 @@
 pub mod date;
 pub mod elevation;
 pub mod env;
+mod icon;
 pub mod inventory;
 mod paths;
 mod registry;

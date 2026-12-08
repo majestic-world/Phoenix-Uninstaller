@@ -18,7 +18,7 @@
 | 01 | implemented | (ver commit) | build, clippy, fmt, janela capturada |
 | 02 | implemented | (ver commit) | testes inventory + format, janela capturada |
 | 03 | implemented | (ver commit) | testes program_list, janela capturada |
-| 04 | ready-for-agent | | |
+| 04 | implemented | (ver commit) | testes size_and_icon, janela capturada |
 | 05 | ready-for-agent | | |
 | 06 | ready-for-agent | | |
 | 07 | ready-for-agent | | |
