@@ -16,7 +16,7 @@ use windows::core::{HSTRING, Interface};
 use crate::com::Apartment;
 use crate::env::{Environment, RegistryLocation};
 use crate::guard::Guard;
-use crate::inventory::{InstalledProgram, ProgramId, guid};
+use crate::inventory::{InstalledProgram, ProgramId, guid, load_registrations};
 use crate::matching::{NameMatch, ProductNames, is_publisher_name, match_name, normalize_item};
 use crate::uninstall::ProgramSnapshot;
 use crate::{paths, registry};
@@ -114,19 +114,18 @@ pub enum ScanPhase {
     Review,
 }
 
-/// Scans for leftovers of `snapshot`. `installed` is the current inventory;
-/// the snapshot's own entry, when still registered, is not treated as another program.
+/// Scans for leftovers of `snapshot`. Every other registered program, hidden
+/// components included, is protected; the snapshot's own entry, when still
+/// registered, is not treated as another program.
 pub fn scan_leftovers(
     snapshot: &ProgramSnapshot,
-    installed: &[InstalledProgram],
     env: &Environment,
     mut entering: impl FnMut(ScanPhase),
 ) -> Vec<Leftover> {
     let _apartment = Apartment::enter();
-    let others: Vec<InstalledProgram> = installed
-        .iter()
+    let others: Vec<InstalledProgram> = load_registrations(env)
+        .into_iter()
         .filter(|p| p.id != snapshot.id)
-        .cloned()
         .collect();
     let scan = Scan::new(snapshot, &others, env);
     let mut found = Vec::new();
@@ -392,7 +391,7 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let child = location.child(&name);
-            let explicit = self.install.is_some() && self.points_into_install(&child);
+            let explicit = self.owned_by_reference(&child);
             let named = self
                 .score_name(&name, location.name(), level)
                 .and_then(|(score, reason)| Some((confidence(score)?, reason)));
@@ -415,14 +414,30 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn points_into_install(&self, location: &RegistryLocation) -> bool {
+    /// Whether a key unrelated by name belongs to this program by what it holds:
+    /// a value points into the install folder, no value points to a path
+    /// elsewhere and there are no subkeys. A vendor key that also holds other
+    /// products' settings or subkeys is never offered as a whole for one value.
+    fn owned_by_reference(&self, location: &RegistryLocation) -> bool {
         let (Some(install), Some(key)) = (self.install.as_deref(), registry::open(location)) else {
             return false;
         };
-        registry::string_values(&key).iter().any(|value| {
-            let value = value.trim().trim_matches('"');
-            paths::is_within(&paths::normalize(Path::new(value)), install)
-        })
+        if !registry::subkey_names(&key).is_empty() {
+            return false;
+        }
+        let mut references = false;
+        for value in registry::string_values(&key) {
+            let value = Path::new(value.trim().trim_matches('"'));
+            if !value.is_absolute() {
+                continue;
+            }
+            if paths::is_within(&paths::normalize(value), install) {
+                references = true;
+            } else {
+                return false;
+            }
+        }
+        references
     }
 
     fn shortcuts(&self, found: &mut Vec<Leftover>) {

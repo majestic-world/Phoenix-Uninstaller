@@ -1,11 +1,14 @@
 //! Path helpers: environment expansion and normalized comparison.
 
+use std::ffi::OsString;
 use std::fs::{DirEntry, Metadata};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows::core::PCWSTR;
+use windows::core::{HSTRING, PCWSTR};
 
 /// Expands `%VAR%` references; returns the input unchanged on failure.
 pub(crate) fn expand_env(value: &str) -> String {
@@ -81,6 +84,30 @@ pub(crate) fn is_within(path: &str, base: &str) -> bool {
 pub(crate) fn is_drive_root(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() == 2 || (bytes.len() == 3 && bytes[2] == b'\\')) && bytes[1] == b':'
+}
+
+/// Where an existing item really is: short (8.3) names expanded and junctions
+/// in its parent folders followed. The item itself is not resolved, since a
+/// link is removed as a link. `None` when the item or its parent cannot be read.
+pub(crate) fn real_location(path: &Path) -> Option<PathBuf> {
+    let long = long_path(path)?;
+    let parent = std::fs::canonicalize(long.parent()?).ok()?;
+    Some(parent.join(long.file_name()?))
+}
+
+fn long_path(path: &Path) -> Option<PathBuf> {
+    let short = HSTRING::from(path.as_os_str());
+    // SAFETY: the first call sizes the buffer, the second fills at most that many units.
+    unsafe {
+        let needed = GetLongPathNameW(&short, None);
+        if needed == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; needed as usize];
+        let written = GetLongPathNameW(&short, Some(&mut buffer)) as usize;
+        (written != 0 && written < buffer.len())
+            .then(|| PathBuf::from(OsString::from_wide(&buffer[..written])))
+    }
 }
 
 /// Whether the file or folder is a reparse point (junction, symlink, ...).

@@ -133,7 +133,7 @@ fn write_reg(
     utf16(out, "\u{feff}Windows Registry Editor Version 5.00\r\n\r\n[")?;
     utf16(out, hive)?;
     utf16(out, "\\")?;
-    utf16(out, &key.path)?;
+    utf16(out, &key.native_path())?;
     utf16(out, "]\r\n\"")?;
     for unit in name.encode_utf16() {
         if unit == u16::from(b'\\') || unit == u16::from(b'"') {

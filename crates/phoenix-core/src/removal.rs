@@ -4,24 +4,30 @@
 
 mod value;
 
+use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::E_ABORT;
+use windows::Win32::Foundation::{E_ABORT, MAX_PATH};
+use windows::Win32::Storage::FileSystem::{
+    GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE,
-    FOFX_RECYCLEONDELETE, FOLDERID_System, FileOperation, IFileOperation, IShellItem,
-    KF_FLAG_DONT_VERIFY, SHCreateItemFromParsingName, SHGetKnownFolderPath,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOLDERID_System, FileOperation, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, KF_FLAG_DONT_VERIFY,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath,
 };
-use windows::core::{HSTRING, Result as WindowsResult};
+use windows::core::{ComObject, HRESULT, HSTRING, PCWSTR, Ref, Result as WindowsResult, implement};
 
 use crate::com::Apartment;
 use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
 use crate::guard::{Guard, Refusal};
-use crate::inventory::{InstalledProgram, is_orphan};
+use crate::inventory::{InstalledProgram, is_orphan, load_registrations};
 use crate::leftovers::{Leftover, Location};
 use crate::{paths, registry};
 
@@ -29,6 +35,9 @@ use crate::{paths, registry};
 pub enum RemovalResult {
     /// Moved to the Recycle Bin, or deleted from the registry after a backup.
     Removed,
+    /// Windows could not recycle it and deleted it permanently after the user
+    /// accepted its own warning.
+    DeletedPermanently,
     /// A junction or symbolic link was removed; the folder it pointed to is untouched.
     Unlinked,
     /// Nothing to remove anymore.
@@ -45,23 +54,18 @@ pub struct RemovalReport {
     pub backup_folder: Option<PathBuf>,
 }
 
-/// Removes `items` one by one; a failure never stops the others. `installed` is
-/// the current inventory: install folders of programs that stay installed are
+/// Removes `items` one by one; a failure never stops the others. Every
+/// registered program that stays installed, hidden components included, is
 /// protected, including a program reinstalled since the scan. Only orphan
 /// entries being cleaned (uninstaller gone, or product unknown to Windows
 /// Installer) do not protect their own folder and entry.
-pub fn remove_leftovers(
-    items: &[Leftover],
-    installed: &[InstalledProgram],
-    env: &Environment,
-) -> RemovalReport {
+pub fn remove_leftovers(items: &[Leftover], env: &Environment) -> RemovalReport {
     let _apartment = Apartment::enter();
-    let staying: Vec<InstalledProgram> = installed
-        .iter()
+    let staying: Vec<InstalledProgram> = load_registrations(env)
+        .into_iter()
         .filter(|program| {
             !(is_orphan(program) && items.iter().any(|item| item.program == program.id))
         })
-        .cloned()
         .collect();
     let guard = Guard::new(env, &staying);
     let mut backups = Backups::new(env);
@@ -94,66 +98,244 @@ fn remove_path(path: &Path, guard: &Guard) -> RemovalResult {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return RemovalResult::AlreadyGone;
     };
-    if let Err(refusal) = guard
-        .check_path(path)
-        .and_then(|()| check_real_path(path, guard))
-    {
+    if let Err(refusal) = guard.check_path(path) {
         return RemovalResult::Refused(refusal);
     }
-    let link = paths::is_reparse_point(&metadata);
-    let removed = if link {
+    let removed = if paths::is_reparse_point(&metadata) {
         // Only the link goes; the folder it points to is never entered.
         if paths::has_directory_attribute(&metadata) {
             std::fs::remove_dir(path)
         } else {
             std::fs::remove_file(path)
         }
+        .map(|()| RemovalResult::Unlinked)
         .map_err(|error| error.to_string())
+    } else if let Some(reason) = recycle_bin_refusal(path, &metadata) {
+        return RemovalResult::Failed(format!("{reason}; o item foi mantido"));
     } else {
-        recycle(path).map_err(|error| error.message())
+        recycle(path)
+            .map(|deletion| match deletion {
+                Deletion::Recycled => RemovalResult::Removed,
+                Deletion::Permanent => RemovalResult::DeletedPermanently,
+            })
+            .map_err(|error| error.message())
     };
     match removed {
-        Ok(()) if std::fs::symlink_metadata(path).is_ok() => {
+        Ok(_) if std::fs::symlink_metadata(path).is_ok() => {
             RemovalResult::Failed("o item continua no lugar".to_owned())
         }
-        Ok(()) if link => RemovalResult::Unlinked,
-        Ok(()) => RemovalResult::Removed,
+        Ok(result) => result,
         Err(reason) => RemovalResult::Failed(reason),
     }
 }
 
-/// Checks where the item really is: a parent folder may have become a junction
-/// since the scan. The item itself is not resolved, since a link is removed as a link.
-fn check_real_path(path: &Path, guard: &Guard) -> Result<(), Refusal> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(());
+/// Why Windows would delete `path` permanently instead of recycling it, judged
+/// from its drive and the user's Recycle Bin settings for that drive. A case
+/// this misses is still never deleted silently: the Shell warns first.
+fn recycle_bin_refusal(path: &Path, metadata: &Metadata) -> Option<&'static str> {
+    /// `DRIVE_FIXED` from `GetDriveTypeW`.
+    const DRIVE_FIXED: u32 = 3;
+    let wide = HSTRING::from(path.as_os_str());
+    let mut root = [0u16; MAX_PATH as usize + 1];
+    let mut volume = [0u16; 64];
+    // SAFETY: both buffers outlive the calls, which write NUL-terminated strings into them.
+    let volume = unsafe {
+        if GetVolumePathNameW(&wide, &mut root).is_err() {
+            return Some("não foi possível identificar a unidade do item");
+        }
+        if GetDriveTypeW(PCWSTR(root.as_ptr())) != DRIVE_FIXED {
+            return Some("a unidade não tem Lixeira");
+        }
+        if GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut volume).is_err() {
+            return Some("não foi possível identificar a unidade do item");
+        }
+        let length = volume
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(volume.len());
+        String::from_utf16_lossy(&volume[..length])
     };
-    match std::fs::canonicalize(parent) {
-        Ok(real_parent) => guard.check_path(&real_parent.join(name)),
-        // The parent vanished or is unreadable: the removal itself will fail.
-        Err(_) => Ok(()),
+    // `\\?\Volume{GUID}\` names the drive's Recycle Bin settings.
+    let guid = volume
+        .trim_start_matches(r"\\?\Volume")
+        .trim_end_matches('\\');
+    let settings = registry::open(&RegistryLocation::new(
+        Hive::CurrentUser,
+        RegistryView::Native,
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"),
+    ))?;
+    if registry::u32(&settings, "NukeOnDelete") == Some(1) {
+        return Some("a Lixeira desta unidade está desativada");
     }
+    let capacity = u64::from(registry::u32(&settings, "MaxCapacity")?) * 1024 * 1024;
+    let size = if paths::has_directory_attribute(metadata) {
+        paths::directory_size(path)
+    } else {
+        metadata.len()
+    };
+    (size > capacity).then_some("o item é maior que o limite da Lixeira desta unidade")
 }
 
-/// Moves a file or folder to the Recycle Bin without any shell dialog.
-fn recycle(path: &Path) -> WindowsResult<()> {
+enum Deletion {
+    Recycled,
+    /// The Shell could not recycle it and the user accepted its warning.
+    Permanent,
+}
+
+/// Moves a file or folder to the Recycle Bin. No dialog shows, except the
+/// Shell's own warning when it would delete the item permanently instead.
+fn recycle(path: &Path) -> WindowsResult<Deletion> {
+    let sink = ComObject::new(DeleteSink::default());
     // SAFETY: COM objects are released when dropped; the path outlives the calls.
     unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         operation.SetOperationFlags(
             FOF_ALLOWUNDO
                 | FOF_NOCONFIRMATION
+                | FOF_WANTNUKEWARNING
                 | FOF_SILENT
                 | FOF_NOERRORUI
                 | FOFX_RECYCLEONDELETE
                 | FOFX_EARLYFAILURE,
         )?;
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-        operation.DeleteItem(&item, None)?;
+        let events: IFileOperationProgressSink = sink.to_interface();
+        operation.DeleteItem(&item, &events)?;
         operation.PerformOperations()?;
         if operation.GetAnyOperationsAborted()?.as_bool() {
             return Err(E_ABORT.into());
         }
+    }
+    Ok(if sink.permanent.load(Ordering::Relaxed) {
+        Deletion::Permanent
+    } else {
+        Deletion::Recycled
+    })
+}
+
+/// Learns from the Shell whether a deleted item reached the Recycle Bin.
+#[implement(IFileOperationProgressSink)]
+#[derive(Default)]
+struct DeleteSink {
+    permanent: AtomicBool,
+}
+
+impl IFileOperationProgressSink_Impl for DeleteSink_Impl {
+    fn PostDeleteItem(
+        &self,
+        _flags: u32,
+        _item: Ref<IShellItem>,
+        result: HRESULT,
+        recycled: Ref<IShellItem>,
+    ) -> WindowsResult<()> {
+        // A deleted item without its new Recycle Bin item was deleted permanently.
+        if result.is_ok() && recycled.is_none() {
+            self.permanent.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn StartOperations(&self) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn FinishOperations(&self, _result: HRESULT) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn UpdateProgress(&self, _: u32, _: u32) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn ResetTimer(&self) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn PauseTimer(&self) -> WindowsResult<()> {
+        Ok(())
+    }
+
+    fn ResumeTimer(&self) -> WindowsResult<()> {
         Ok(())
     }
 }
@@ -213,15 +395,13 @@ impl Backups {
             Hive::LocalMachine => "HKLM",
             Hive::CurrentUser => "HKCU",
         };
-        let view = match key.view {
-            RegistryView::Native => "/reg:64",
-            RegistryView::Wow32 => "/reg:32",
-        };
+        // Named by its native path, so a double-click import restores a 32-bit
+        // key into the 32-bit view it came from.
         let output = Command::new(system_tool("reg.exe")?)
             .arg("export")
-            .arg(format!(r"{hive}\{}", key.path))
+            .arg(format!(r"{hive}\{}", key.native_path()))
             .arg(&file)
-            .args(["/y", view])
+            .args(["/y", "/reg:64"])
             .output()
             .map_err(|error| error.to_string())?;
         if output.status.success() && file.is_file() {

@@ -80,6 +80,24 @@ impl RegistryLocation {
                 .strip_prefix(&base)
                 .is_some_and(|rest| rest.starts_with('\\'))
     }
+
+    /// The path that names this key in the native view: a 32-bit key below
+    /// `HKLM\SOFTWARE` lives in `SOFTWARE\WOW6432Node`. Backups use it, so a
+    /// double-click import restores the key into the view it came from.
+    pub(crate) fn native_path(&self) -> String {
+        const SOFTWARE: &str = "SOFTWARE";
+        let redirected = self.hive == Hive::LocalMachine && self.view == RegistryView::Wow32;
+        match self.path.split_at_checked(SOFTWARE.len()) {
+            Some((head, rest))
+                if redirected
+                    && head.eq_ignore_ascii_case(SOFTWARE)
+                    && (rest.is_empty() || rest.starts_with('\\')) =>
+            {
+                format!(r"{head}\WOW6432Node{rest}")
+            }
+            _ => self.path.clone(),
+        }
+    }
 }
 
 impl fmt::Display for RegistryLocation {
@@ -244,5 +262,35 @@ impl Environment {
             folders,
             backup_dir,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Hive, RegistryLocation, RegistryView};
+
+    #[test]
+    fn backups_name_32_bit_machine_keys_by_their_wow6432node_path() {
+        let key = |hive, view, path| RegistryLocation::new(hive, view, path).native_path();
+        assert_eq!(
+            key(
+                Hive::LocalMachine,
+                RegistryView::Wow32,
+                r"SOFTWARE\Vendor\App"
+            ),
+            r"SOFTWARE\WOW6432Node\Vendor\App"
+        );
+        assert_eq!(
+            key(Hive::LocalMachine, RegistryView::Native, r"SOFTWARE\Vendor"),
+            r"SOFTWARE\Vendor"
+        );
+        assert_eq!(
+            key(Hive::CurrentUser, RegistryView::Wow32, r"Software\Vendor"),
+            r"Software\Vendor"
+        );
+        assert_eq!(
+            key(Hive::LocalMachine, RegistryView::Wow32, r"SOFTWAREX\Vendor"),
+            r"SOFTWAREX\Vendor"
+        );
     }
 }

@@ -41,7 +41,7 @@ fn demo(t: &TestEnv) -> ProgramSnapshot {
 }
 
 fn scan(t: &TestEnv, snapshot: &ProgramSnapshot) -> Vec<Leftover> {
-    scan_leftovers(snapshot, &load_programs(&t.env), &t.env, |_| {})
+    scan_leftovers(snapshot, &t.env, |_| {})
 }
 
 fn find_path<'a>(leftovers: &'a [Leftover], path: &Path) -> Option<&'a Leftover> {
@@ -94,7 +94,7 @@ fn the_remaining_install_folder_is_offered_with_high_confidence_and_its_size() {
     }
 
     let mut phases = Vec::new();
-    let leftovers = scan_leftovers(&snapshot, &load_programs(&t.env), &t.env, |phase| {
+    let leftovers = scan_leftovers(&snapshot, &t.env, |phase| {
         phases.push(phase);
     });
     assert_eq!(
@@ -652,4 +652,83 @@ fn a_windows_subfolder_is_not_an_install_folder() {
     let program = load_programs(&t.env).remove(0);
 
     assert_eq!(ProgramSnapshot::of(&program, &t.env).install_location, None);
+}
+
+#[test]
+fn hidden_components_keep_the_folder_they_live_in() {
+    let t = TestEnv::new();
+    let snapshot = demo(&t);
+    let component = dir(&t, r"Program Files\Phoenix Demo App\runtime");
+    let exe = t.file(r"Program Files\Phoenix Demo App\runtime\u.exe");
+    t.entry("UninstallB", "Runtime")
+        .string("DisplayName", "Demo Runtime")
+        .string("InstallLocation", &component.display().to_string())
+        .string("UninstallString", &format!("\"{}\"", exe.display()))
+        .dword("SystemComponent", 1);
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert!(
+        find_path(&leftovers, &t.path(r"Program Files\Phoenix Demo App")).is_none(),
+        "offered the folder of a hidden component that is still installed"
+    );
+}
+
+#[test]
+fn a_key_with_subkeys_or_other_paths_is_not_offered_for_one_reference() {
+    let t = TestEnv::new();
+    let snapshot = demo(&t);
+    let reference = t
+        .path(r"Program Files\Phoenix Demo App\tool.exe")
+        .display()
+        .to_string();
+    t.registry
+        .create(r"SoftwareA\Acme")
+        .set_string("SuiteTool", &reference)
+        .unwrap();
+    t.registry
+        .create(r"SoftwareA\Acme\Other Product")
+        .set_string("Setting", "kept")
+        .unwrap();
+    let mixed = t.registry.create(r"SoftwareB\Tools");
+    mixed.set_string("Demo", &reference).unwrap();
+    let other = t.path(r"Program Files\Other\o.exe").display().to_string();
+    mixed.set_string("Other", &other).unwrap();
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert!(find_key(&leftovers, &t.registry.location(r"SoftwareA\Acme")).is_none());
+    assert!(find_key(&leftovers, &t.registry.location(r"SoftwareB\Tools")).is_none());
+}
+
+#[test]
+fn a_short_name_alias_of_a_known_folder_is_never_offered() {
+    let t = TestEnv::new();
+    t.file(r"Program Files\Common Files\Shared Vendor\x.dll");
+    let script = format!(
+        "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{}').ShortPath",
+        t.env.folders.common_files.display()
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    let alias = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let snapshot = uninstalled(
+        &t,
+        "Phoenix Demo App",
+        "Phoenix Demo",
+        &alias.display().to_string(),
+    );
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert!(
+        leftovers.iter().all(|l| match &l.location {
+            Location::Path(path) => !path.starts_with(&alias),
+            _ => true,
+        }),
+        "offered {} through its short name",
+        alias.display()
+    );
 }

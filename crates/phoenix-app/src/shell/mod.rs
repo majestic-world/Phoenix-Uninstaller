@@ -283,14 +283,13 @@ impl Shell {
         let (sender, receiver) = async_channel::unbounded();
         cx.spawn(async move |this, cx| {
             let worker = cx.background_executor().spawn(async move {
-                let installed = load_programs(&env);
                 let mut seen = HashSet::new();
                 let total = targets.len();
                 targets
                     .iter()
                     .enumerate()
                     .flat_map(|(index, snapshot)| {
-                        scan_leftovers(snapshot, &installed, &env, |phase| {
+                        scan_leftovers(snapshot, &env, |phase| {
                             let _ = sender.try_send(ScanProgress::entering(index, total, phase));
                         })
                     })
@@ -345,7 +344,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let report = cx
                 .background_executor()
-                .spawn(async move { remove_leftovers(&selected, &load_programs(&env), &env) })
+                .spawn(async move { remove_leftovers(&selected, &env) })
                 .await;
             this.update(cx, |this, cx| {
                 this.flow.removal_finished(report);

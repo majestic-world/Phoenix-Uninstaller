@@ -58,7 +58,7 @@ fn value_leftover(t: &TestEnv, key: &str, name: &str) -> Leftover {
 }
 
 fn remove(t: &TestEnv, items: &[Leftover]) -> RemovalReport {
-    remove_leftovers(items, &load_programs(&t.env), &t.env)
+    remove_leftovers(items, &t.env)
 }
 
 fn dir_with_file(t: &TestEnv, relative: &str) -> PathBuf {
@@ -566,4 +566,54 @@ fn the_entry_of_a_program_reinstalled_before_the_removal_is_kept() {
         RemovalResult::Refused(Refusal::OtherProgram)
     );
     assert!(t.registry.exists(r"UninstallA\Comeback"));
+}
+
+#[test]
+fn the_folder_of_a_hidden_component_is_refused() {
+    let t = TestEnv::new();
+    let folder = dir_with_file(&t, r"Program Files\Gone App");
+    let exe = t.file(r"Program Files\Gone App\runtime\u.exe");
+    t.entry("UninstallA", "Runtime")
+        .string("DisplayName", "Gone App Runtime")
+        .string(
+            "InstallLocation",
+            &exe.parent().unwrap().display().to_string(),
+        )
+        .string("UninstallString", &format!("\"{}\"", exe.display()))
+        .dword("SystemComponent", 1);
+
+    let report = remove(&t, &[path_leftover(&folder, LeftoverKind::Folder)]);
+
+    assert_eq!(
+        report.items[0].1,
+        RemovalResult::Refused(Refusal::OtherProgram)
+    );
+    assert!(exe.exists());
+}
+
+#[test]
+fn an_item_larger_than_the_recycle_bin_is_kept() {
+    let t = TestEnv::new();
+    let file = t.file(r"Gone App\huge.bin");
+    // A sparse file: 4 TB long, no space used. Windows would delete it permanently.
+    let fsutil = |command: &[&str], length: &[&str]| {
+        let output = Command::new("fsutil")
+            .args(command)
+            .arg(&file)
+            .args(length)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    fsutil(&["sparse", "setflag"], &[]);
+    fsutil(&["file", "seteof"], &["4000000000000"]);
+
+    let report = remove(&t, &[path_leftover(&file, LeftoverKind::File)]);
+
+    assert!(
+        matches!(&report.items[0].1, RemovalResult::Failed(reason) if reason.contains("Lixeira")),
+        "{:?}",
+        report.items[0].1
+    );
+    assert!(file.exists());
 }

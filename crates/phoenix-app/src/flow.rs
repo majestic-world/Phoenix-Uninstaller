@@ -556,7 +556,9 @@ pub fn removal_totals(report: &RemovalReport) -> RemovalTotals {
     let mut totals = RemovalTotals::default();
     for (item, result) in &report.items {
         let removed = match result {
-            RemovalResult::Removed | RemovalResult::Unlinked => true,
+            RemovalResult::Removed
+            | RemovalResult::DeletedPermanently
+            | RemovalResult::Unlinked => true,
             RemovalResult::AlreadyGone | RemovalResult::Refused(_) | RemovalResult::Failed(_) => {
                 false
             }
@@ -630,6 +632,9 @@ pub fn refusal_label(refusal: Refusal) -> &'static str {
 pub fn result_label(result: &RemovalResult) -> String {
     match result {
         RemovalResult::Removed => "Removido".to_owned(),
+        RemovalResult::DeletedPermanently => {
+            "Excluído permanentemente: não coube na Lixeira".to_owned()
+        }
         RemovalResult::Unlinked => "Link removido; o destino foi preservado".to_owned(),
         RemovalResult::AlreadyGone => "Já não existia".to_owned(),
         RemovalResult::Refused(refusal) => format!("Recusado: {}", refusal_label(*refusal)),
@@ -648,7 +653,14 @@ pub fn report_summary(report: &RemovalReport) -> Vec<String> {
     };
     [
         (
-            count(|r| matches!(r, RemovalResult::Removed | RemovalResult::Unlinked)),
+            count(|r| {
+                matches!(
+                    r,
+                    RemovalResult::Removed
+                        | RemovalResult::DeletedPermanently
+                        | RemovalResult::Unlinked
+                )
+            }),
             "item removido",
             "itens removidos",
         ),

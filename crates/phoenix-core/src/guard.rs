@@ -74,28 +74,38 @@ impl Guard {
         }
     }
 
+    /// Checks the path as written and, for an existing item, where it really is
+    /// (short names expanded, parent junctions followed): an 8.3 alias of a
+    /// protected folder is refused like its long name.
     pub fn check_path(&self, path: &Path) -> Result<(), Refusal> {
-        let path = paths::normalize(path);
-        if paths::is_drive_root(&path) {
+        self.check_normalized(&paths::normalize(path))?;
+        match paths::real_location(path) {
+            Some(real) => self.check_normalized(&paths::normalize(&real)),
+            None => Ok(()),
+        }
+    }
+
+    fn check_normalized(&self, path: &str) -> Result<(), Refusal> {
+        if paths::is_drive_root(path) {
             return Err(Refusal::DriveRoot);
         }
-        if paths::is_within(&path, &self.windows) {
+        if paths::is_within(path, &self.windows) {
             return Err(Refusal::SystemFolder);
         }
-        if self.known_folders.contains(&path) {
+        if self.known_folders.iter().any(|known| known == path) {
             return Err(Refusal::KnownFolder);
         }
         if self
             .known_folders
             .iter()
-            .any(|known| paths::is_within(known, &path))
+            .any(|known| paths::is_within(known, path))
         {
             return Err(Refusal::ContainsKnownFolder);
         }
         if self
             .other_programs
             .iter()
-            .any(|other| paths::is_within(&path, other) || paths::is_within(other, &path))
+            .any(|other| paths::is_within(path, other) || paths::is_within(other, path))
         {
             return Err(Refusal::OtherProgram);
         }

@@ -120,25 +120,36 @@ pub struct InstalledProgram {
 /// (same key name and display name) are listed once, from the first root.
 pub fn load_programs(env: &Environment) -> Vec<InstalledProgram> {
     let mut seen = HashSet::new();
-    let mut programs = Vec::new();
-    for root in &env.uninstall_roots {
-        let Some(root_key) = registry::open(root) else {
-            continue;
-        };
-        for name in registry::subkey_names(&root_key) {
+    uninstall_entries(env)
+        .filter_map(|(key, location)| read_entry(&key, location, env))
+        .filter(|program| {
+            seen.insert((
+                program.registry_key.name().to_lowercase(),
+                program.name.to_lowercase(),
+            ))
+        })
+        .collect()
+}
+
+/// Every uninstall entry, hidden components, duplicates and entries without a
+/// display name or uninstall command included: what the guard protects. A
+/// component the list hides is still installed and still owns its folder.
+pub(crate) fn load_registrations(env: &Environment) -> Vec<InstalledProgram> {
+    uninstall_entries(env)
+        .map(|(key, location)| read_registration(&key, location, env))
+        .collect()
+}
+
+fn uninstall_entries(env: &Environment) -> impl Iterator<Item = (Key, RegistryLocation)> + '_ {
+    env.uninstall_roots.iter().flat_map(|root| {
+        let names = registry::open(root)
+            .map(|root_key| registry::subkey_names(&root_key))
+            .unwrap_or_default();
+        names.into_iter().filter_map(move |name| {
             let location = root.child(&name);
-            let Some(key) = registry::open(&location) else {
-                continue;
-            };
-            let Some(program) = read_entry(&key, location, env) else {
-                continue;
-            };
-            if seen.insert((name.to_lowercase(), program.name.to_lowercase())) {
-                programs.push(program);
-            }
-        }
-    }
-    programs
+            Some((registry::open(&location)?, location))
+        })
+    })
 }
 
 /// Size of the install folder, or `None` when it does not exist or is shared.
@@ -222,19 +233,15 @@ fn read_entry(
     location: RegistryLocation,
     env: &Environment,
 ) -> Option<InstalledProgram> {
-    let name = registry::string(key, "DisplayName")?;
-    let command_line = registry::string(key, "UninstallString")?;
+    registry::string(key, "DisplayName")?;
+    registry::string(key, "UninstallString")?;
     if is_hidden(key) {
         return None;
     }
-    let product_code = (registry::u32(key, "WindowsInstaller") == Some(1))
-        .then(|| location.name())
-        .filter(|name| is_guid(name))
-        .map(str::to_owned);
-    let uninstaller = resolve_command(&command_line, product_code, env);
-    let icon = registry::string(key, "DisplayIcon")
+    let mut program = read_registration(key, location, env);
+    program.icon = registry::string(key, "DisplayIcon")
         .and_then(|value| parse_icon(&value))
-        .or_else(|| match &uninstaller {
+        .or_else(|| match &program.uninstaller {
             UninstallCommand::Executable { program, .. } => Some(IconSource {
                 path: program.clone(),
                 index: 0,
@@ -242,9 +249,25 @@ fn read_entry(
             UninstallCommand::WindowsInstaller { product_code } => msi_product_icon(product_code),
             UninstallCommand::Missing { .. } | UninstallCommand::Ambiguous { .. } => None,
         });
-    Some(InstalledProgram {
+    Some(program)
+}
+
+/// Any uninstall entry, without its icon. A missing display name reads as
+/// empty and a missing uninstall command as `Missing`.
+fn read_registration(key: &Key, location: RegistryLocation, env: &Environment) -> InstalledProgram {
+    let product_code = (registry::u32(key, "WindowsInstaller") == Some(1))
+        .then(|| location.name())
+        .filter(|name| is_guid(name))
+        .map(str::to_owned);
+    let uninstaller = match registry::string(key, "UninstallString") {
+        Some(command_line) => resolve_command(&command_line, product_code, env),
+        None => UninstallCommand::Missing {
+            command_line: String::new(),
+        },
+    };
+    InstalledProgram {
         id: ProgramId::of(&location),
-        name,
+        name: registry::string(key, "DisplayName").unwrap_or_default(),
         publisher: registry::string(key, "Publisher"),
         version: registry::string(key, "DisplayVersion"),
         install_location: registry::string(key, "InstallLocation")
@@ -258,10 +281,10 @@ fn read_entry(
                 bytes: u64::from(kb) * 1024,
                 source: SizeSource::Estimated,
             }),
-        icon,
+        icon: None,
         uninstaller,
         registry_key: location,
-    })
+    }
 }
 
 fn is_hidden(key: &Key) -> bool {

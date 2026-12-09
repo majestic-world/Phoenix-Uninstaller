@@ -159,6 +159,7 @@ fn render_details(report: &Report) -> impl IntoElement {
                 RemovalResult::Removed | RemovalResult::Unlinked => {
                     (IconName::CircleCheck, theme::ACCENT)
                 }
+                RemovalResult::DeletedPermanently => (IconName::CircleCheck, theme::WARNING),
                 RemovalResult::AlreadyGone => (IconName::CircleCheck, theme::MUTED),
                 RemovalResult::Refused(_) => (IconName::Ban, theme::WARNING),
                 RemovalResult::Failed(_) => (IconName::CircleX, theme::DANGER),
