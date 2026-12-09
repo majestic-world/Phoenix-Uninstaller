@@ -502,8 +502,10 @@ mod review {
 
 mod removal {
     use super::*;
+    use phoenix_app::flow::{QueueItem, removed_size_label};
     use phoenix_app::flow::{RemovalTotals, removal_totals, report_summary, result_label};
     use phoenix_core::guard::Refusal;
+    use phoenix_core::inventory::{Size, SizeSource};
     use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
     use phoenix_core::removal::{RemovalReport, RemovalResult};
     use std::path::PathBuf;
@@ -588,6 +590,57 @@ mod removal {
 
         flow.finish();
         assert!(matches!(flow.screen(), Screen::Programs));
+    }
+
+    #[test]
+    fn final_size_adds_only_confirmed_programs_and_successfully_removed_leftovers() {
+        let mb = 1024 * 1024;
+        let mut app = program("A");
+        app.size = Some(Size {
+            bytes: 1024 * mb,
+            source: SizeSource::Estimated,
+        });
+        let removed = QueueItem {
+            program: app,
+            snapshot: None,
+            status: ItemStatus::Removed {
+                reboot_required: false,
+            },
+        };
+        let ignored = QueueItem {
+            status: ItemStatus::Ignored,
+            ..removed.clone()
+        };
+        let files = Leftover {
+            size: Some(300 * mb),
+            ..leftover(r"C:\cache")
+        };
+        let cleanup = RemovalReport {
+            items: vec![
+                (files.clone(), RemovalResult::Removed),
+                (files, RemovalResult::Failed("em uso".into())),
+            ],
+            backup_folder: None,
+        };
+        let bytes = removal_totals(&cleanup).bytes;
+        let mut results = [removed, ignored];
+        assert_eq!(
+            removed_size_label(&results, bytes),
+            "Total removido (estimado): 1,3 GB"
+        );
+        assert_eq!(
+            removed_size_label(&results, 0),
+            "Total removido (estimado): 1,0 GB"
+        );
+        results[0].program.size = None;
+        assert_eq!(
+            removed_size_label(&results, bytes),
+            "Total removido (parcial): 300,0 MB"
+        );
+        assert_eq!(
+            removed_size_label(&results, 0),
+            "Total removido: tamanho indisponível"
+        );
     }
 
     #[test]

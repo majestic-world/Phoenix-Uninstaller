@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use phoenix_app::flow::{
     ItemStatus, Review, confidence_label, kind_label, leftovers_headline, location_label,
-    reason_label, success_headline, uninstalled_count,
+    reason_label, removed_size_label, success_headline, uninstalled_count,
 };
 use phoenix_app::format::{format_size, plural};
 use phoenix_core::leftovers::{Confidence, FolderContents, LeftoverKind};
@@ -61,6 +61,7 @@ impl Shell {
                 .child(mark(Icon::new(IconName::Check), theme::ACCENT))
                 .child(headline(success_headline(uninstalled)))
                 .child(hint("Nenhum resto foi encontrado."))
+                .children((uninstalled > 0).then(|| hint(removed_size_label(&review.results, 0))))
                 .children((review.results.len() > 1).then(|| self.render_statuses(&review.results)))
                 .child(div().flex_1())
                 .child(buttons([pill("review-done", "OK", true)

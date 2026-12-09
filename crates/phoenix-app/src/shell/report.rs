@@ -4,8 +4,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 use phoenix_app::flow::{
-    Report, location_label, removal_totals, report_headline, report_summary, result_label,
-    uninstalled_count,
+    Report, location_label, removal_totals, removed_size_label, report_headline, report_summary,
+    result_label, uninstalled_count,
 };
 use phoenix_app::format::format_size;
 use phoenix_core::leftovers::Location;
@@ -69,6 +69,7 @@ impl Shell {
         dialog()
             .child(mark(icon, tone))
             .child(headline(report_headline(uninstalled)))
+            .child(hint(removed_size_label(&report.results, totals.bytes)))
             // The details take the cards' place; the dialog keeps its size.
             .children(
                 (!self.show_details).then(|| div().flex().justify_center().gap_4().children(cards)),

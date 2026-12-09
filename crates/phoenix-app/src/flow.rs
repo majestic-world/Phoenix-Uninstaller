@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::format::plural;
+use crate::format::{format_size, plural};
 
 use phoenix_core::guard::Refusal;
 use phoenix_core::inventory::InstalledProgram;
@@ -483,6 +483,25 @@ pub fn uninstalled_count(results: &[QueueItem]) -> usize {
         .iter()
         .filter(|item| matches!(item.status, ItemStatus::Removed { .. }))
         .count()
+}
+
+/// Display estimate from the inventory before uninstall and the successful cleanup results.
+pub fn removed_size_label(results: &[QueueItem], leftover_bytes: u64) -> String {
+    let mut total = leftover_bytes;
+    let mut partial = false;
+    for item in results {
+        if matches!(item.status, ItemStatus::Removed { .. }) {
+            match item.program.size {
+                Some(size) => total = total.saturating_add(size.bytes),
+                None => partial = true,
+            }
+        }
+    }
+    match (partial, total) {
+        (true, 0) => "Total removido: tamanho indisponível".to_owned(),
+        (true, _) => format!("Total removido (parcial): {}", format_size(total)),
+        (false, _) => format!("Total removido (estimado): {}", format_size(total)),
+    }
 }
 
 /// The question of the uninstall confirmation.
