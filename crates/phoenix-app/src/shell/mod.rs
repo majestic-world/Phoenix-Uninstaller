@@ -21,9 +21,10 @@ use phoenix_app::model::ProgramList;
 use phoenix_core::date::Date;
 use phoenix_core::env::Environment;
 use phoenix_core::inventory::{
-    IconImage, IconSource, InstalledProgram, compute_size, is_registered, load_icon, load_programs,
+    IconImage, IconSource, InstalledProgram, compute_size, is_still_registered, load_icon,
+    load_programs,
 };
-use phoenix_core::leftovers::{LeftoverKind, scan_leftovers};
+use phoenix_core::leftovers::{LeftoverKind, combine_scans, scan_leftovers};
 use phoenix_core::removal::remove_leftovers;
 use phoenix_core::uninstall::{FinishSignal, ProgramSnapshot, UninstallProgress, uninstall};
 
@@ -108,6 +109,13 @@ impl Shell {
             spin_turn: 0.,
             _subscriptions: vec![subscription],
         };
+        // Closing during a removal would stop it halfway with no report; Alt+F4
+        // and the taskbar ask here, the title bar button asks `can_close`.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.upgrade()
+                .is_none_or(|shell| shell.read(cx).can_close())
+        });
         shell.reload(cx);
         shell
     }
@@ -283,18 +291,12 @@ impl Shell {
         let (sender, receiver) = async_channel::unbounded();
         cx.spawn(async move |this, cx| {
             let worker = cx.background_executor().spawn(async move {
-                let mut seen = HashSet::new();
                 let total = targets.len();
-                targets
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(index, snapshot)| {
-                        scan_leftovers(snapshot, &env, |phase| {
-                            let _ = sender.try_send(ScanProgress::entering(index, total, phase));
-                        })
+                combine_scans(targets.iter().enumerate().map(|(index, snapshot)| {
+                    scan_leftovers(snapshot, &env, |phase| {
+                        let _ = sender.try_send(ScanProgress::entering(index, total, phase));
                     })
-                    .filter(|leftover| seen.insert(leftover.location.clone()))
-                    .collect::<Vec<_>>()
+                }))
             });
             while let Ok(progress) = receiver.recv().await {
                 if this
@@ -361,8 +363,8 @@ impl Shell {
     }
 
     fn recheck(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Screen::Queue(items) = self.flow.screen() {
-            let still_registered = is_registered(&items[index].program.registry_key);
+        if let (Some(env), Screen::Queue(items)) = (&self.env, self.flow.screen()) {
+            let still_registered = is_still_registered(&items[index].program, env);
             self.flow.recheck(index, still_registered);
             self.scan_if_ready(cx);
             cx.notify();
@@ -387,7 +389,13 @@ impl Shell {
         cx.notify();
     }
 
-    fn render_title_bar(&self) -> impl IntoElement {
+    /// The window stays open while leftovers are being removed.
+    fn can_close(&self) -> bool {
+        !matches!(self.flow.screen(), Screen::Removing(_))
+    }
+
+    fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
         div()
             .relative()
             .flex_none()
@@ -397,6 +405,14 @@ impl Shell {
                     .h(CAPTION_HEIGHT)
                     .pl_0()
                     .cursor_pointer()
+                    .on_close_window(move |_, window, cx| {
+                        if this
+                            .upgrade()
+                            .is_none_or(|shell| shell.read(cx).can_close())
+                        {
+                            window.remove_window();
+                        }
+                    })
                     // Keep the arrow on the drag region, not the pointing hand.
                     .child(div().size_full().cursor_default()),
             )
@@ -513,7 +529,7 @@ impl Render for Shell {
             .size_full()
             .bg(color(theme::BACKGROUND))
             .text_color(color(theme::FOREGROUND))
-            .child(self.render_title_bar())
+            .child(self.render_title_bar(cx))
             .child(
                 // The flow opens dialogs over the programs, below the title bar,
                 // so the window can still be moved and minimized meanwhile.

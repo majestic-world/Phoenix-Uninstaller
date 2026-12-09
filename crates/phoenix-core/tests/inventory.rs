@@ -327,3 +327,54 @@ fn a_dash_word_inside_a_folder_name_keeps_the_command_ambiguous() {
 
     assert_eq!(command, UninstallCommand::Ambiguous { command_line: line });
 }
+
+#[test]
+fn msiexec_commands_that_would_install_or_repair_are_never_run() {
+    for line in [
+        r"MsiExec.exe /I C:\Setup\app.msi",
+        r"MsiExec.exe /fa {12345678-ABCD-ABCD-ABCD-1234567890AB}",
+        "MsiExec.exe /qb",
+    ] {
+        let t = TestEnv::new();
+        assert_eq!(
+            command_for(&t, line),
+            UninstallCommand::NotAnUninstall {
+                command_line: line.to_owned()
+            },
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn msiexec_takes_the_product_code_of_its_action_not_of_a_log_path() {
+    let t = TestEnv::new();
+
+    let command = command_for(
+        &t,
+        r#"MsiExec.exe /L*v "C:\Logs\{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}.log" /X {12345678-ABCD-ABCD-ABCD-1234567890AB}"#,
+    );
+
+    assert_eq!(
+        command,
+        UninstallCommand::WindowsInstaller {
+            product_code: "{12345678-ABCD-ABCD-ABCD-1234567890AB}".into()
+        }
+    );
+}
+
+#[test]
+fn a_tab_separates_the_executable_from_its_switches() {
+    let t = TestEnv::new();
+    let exe = t.file(r"Tools\uninstall.exe");
+
+    let command = command_for(&t, &format!("{}\t/S", exe.display()));
+
+    assert_eq!(
+        command,
+        UninstallCommand::Executable {
+            program: exe,
+            arguments: "/S".into()
+        }
+    );
+}

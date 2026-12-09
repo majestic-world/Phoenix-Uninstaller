@@ -95,8 +95,11 @@ pub fn remove_leftovers(items: &[Leftover], env: &Environment) -> RemovalReport 
 }
 
 fn remove_path(path: &Path, guard: &Guard) -> RemovalResult {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return RemovalResult::AlreadyGone;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return RemovalResult::AlreadyGone,
+        // Unreadable is not gone: the item may still be there.
+        Err(error) => return RemovalResult::Failed(error.to_string()),
     };
     if let Err(refusal) = guard.check_path(path) {
         return RemovalResult::Refused(refusal);

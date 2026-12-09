@@ -323,3 +323,24 @@ fn entry_names_compare_like_the_inventory_does() {
         Err(Refusal::OtherProgram)
     );
 }
+
+#[test]
+fn other_profiles_are_protected_like_this_one() {
+    let t = TestEnv::new();
+    let guard = guard(&t);
+    let other = t.path(r"Users\Someone Else");
+
+    assert_eq!(guard.check_path(&other), Err(Refusal::KnownFolder));
+    assert_eq!(
+        guard.check_path(&other.join(r"AppData\Roaming")),
+        Err(Refusal::KnownFolder)
+    );
+    assert_eq!(
+        guard.check_path(&other.join("AppData")),
+        Err(Refusal::ContainsKnownFolder)
+    );
+    assert_eq!(
+        guard.check_path(&other.join(r"AppData\Roaming\Vendor")),
+        Ok(())
+    );
+}

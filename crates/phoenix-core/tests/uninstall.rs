@@ -281,3 +281,55 @@ fn reads_only_its_own_live_determinate_progress_bar_including_a_relaunched_child
         "a stopped run still has a reading"
     );
 }
+
+#[test]
+fn an_entry_removed_before_its_turn_is_not_run_again() {
+    let t = TestEnv::new();
+    let marker = t.path("ran.txt");
+    let program = register(&t, &format!("--marker \"{}\"", marker.display()));
+    windows_registry::CURRENT_USER
+        .remove_tree(own_key(&t))
+        .unwrap();
+
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
+
+    assert_eq!(
+        outcome,
+        UninstallOutcome::Removed {
+            reboot_required: false
+        }
+    );
+    assert!(!marker.exists(), "ran the uninstaller of a removed entry");
+}
+
+#[test]
+fn an_entry_that_now_holds_another_program_is_not_run() {
+    let t = TestEnv::new();
+    let marker = t.path("ran.txt");
+    let program = register(&t, &format!("--marker \"{}\"", marker.display()));
+    t.entry("UninstallA", "Fake")
+        .string("DisplayName", "Something Else");
+
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
+
+    assert!(
+        matches!(outcome, UninstallOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_duplicate_left_in_another_root_keeps_the_program_registered() {
+    let t = TestEnv::new();
+    let program = register(&t, &format!("--delete-key \"{}\"", own_key(&t)));
+    t.entry("UninstallB", "Fake")
+        .string("DisplayName", "Fake App");
+
+    let outcome = uninstall(&program, &t.env, &FinishSignal::new(), &Default::default());
+
+    assert_eq!(
+        outcome,
+        UninstallOutcome::NotConfirmed { exit_code: Some(0) }
+    );
+}

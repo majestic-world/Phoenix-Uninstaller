@@ -5,9 +5,9 @@ use std::process::Command;
 
 use common::TestEnv;
 use phoenix_core::env::RegistryLocation;
-use phoenix_core::inventory::{InstalledProgram, load_programs};
+use phoenix_core::inventory::{InstalledProgram, ProgramId, load_programs};
 use phoenix_core::leftovers::{
-    Confidence, Leftover, LeftoverKind, Location, Reason, ScanPhase, scan_leftovers,
+    Confidence, Leftover, LeftoverKind, Location, Reason, ScanPhase, combine_scans, scan_leftovers,
 };
 use phoenix_core::uninstall::ProgramSnapshot;
 
@@ -731,4 +731,46 @@ fn a_short_name_alias_of_a_known_folder_is_never_offered() {
         "offered {} through its short name",
         alias.display()
     );
+}
+
+#[test]
+fn shortcuts_to_a_program_that_stays_installed_are_not_offered() {
+    let t = TestEnv::new();
+    let snapshot = demo(&t);
+    let tool = t.file(r"Program Files\Phoenix Demo App\tool\tool.exe");
+    t.entry("UninstallA", "Tool")
+        .string("DisplayName", "Bundled Tool")
+        .string(
+            "InstallLocation",
+            &tool.parent().unwrap().display().to_string(),
+        )
+        .string("UninstallString", &format!("\"{}\"", tool.display()));
+    let link = t.path(
+        r"Users\Tester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Bundled Tool.lnk",
+    );
+    shortcut(&link, &tool);
+
+    let leftovers = scan(&t, &snapshot);
+
+    assert!(find_path(&leftovers, &link).is_none());
+}
+
+#[test]
+fn a_folder_another_scan_already_offers_hides_the_items_inside_it() {
+    let leftover = |path: &str, program: &str| Leftover {
+        program: ProgramId::new(program),
+        kind: LeftoverKind::Folder,
+        location: Location::Path(PathBuf::from(path)),
+        confidence: Confidence::High,
+        reason: Reason::NameMatches,
+        size: None,
+        contents: None,
+    };
+
+    let combined = combine_scans([
+        vec![leftover(r"C:\ProgramData\Vendor\Suite", "B")],
+        vec![leftover(r"C:\ProgramData\Vendor", "A")],
+    ]);
+
+    assert_eq!(combined, [leftover(r"C:\ProgramData\Vendor", "A")]);
 }

@@ -617,3 +617,17 @@ fn an_item_larger_than_the_recycle_bin_is_kept() {
     );
     assert!(file.exists());
 }
+
+#[test]
+fn an_item_that_cannot_be_read_is_a_failure_not_already_gone() {
+    let t = TestEnv::new();
+    let unreadable = t.path("bad<name>.txt");
+
+    let report = remove(&t, &[path_leftover(&unreadable, LeftoverKind::File)]);
+
+    assert!(
+        matches!(report.items[0].1, RemovalResult::Failed(_)),
+        "{:?}",
+        report.items[0].1
+    );
+}

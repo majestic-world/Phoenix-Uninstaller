@@ -8,8 +8,9 @@ use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use phoenix_app::flow::{
-    ItemStatus, Review, confidence_label, kind_label, leftovers_headline, location_label,
-    reason_label, removed_size_label, success_headline, uninstalled_count,
+    ItemStatus, REBOOT_NOTE, Review, confidence_label, kind_label, leftovers_headline,
+    location_label, reason_label, reboot_required, removed_size_label, success_headline,
+    uninstalled_count,
 };
 use phoenix_app::format::{format_size, plural};
 use phoenix_core::leftovers::{Confidence, FolderContents, LeftoverKind};
@@ -61,7 +62,10 @@ impl Shell {
                 .child(mark(Icon::new(IconName::Check), theme::ACCENT))
                 .child(headline(success_headline(uninstalled)))
                 .child(hint("Nenhum resto foi encontrado."))
-                .children((uninstalled > 0).then(|| hint(removed_size_label(&review.results, 0))))
+                .children(
+                    (uninstalled > 0).then(|| hint(removed_size_label(&review.results, None))),
+                )
+                .children(reboot_required(&review.results).then(|| hint(REBOOT_NOTE)))
                 .children((review.results.len() > 1).then(|| self.render_statuses(&review.results)))
                 .child(div().flex_1())
                 .child(buttons([pill("review-done", "OK", true)
@@ -82,6 +86,12 @@ impl Shell {
                     .child(leftovers_headline(uninstalled)),
             )
             .children(render_unfinished(review))
+            .children(reboot_required(&review.results).then(|| {
+                div()
+                    .text_sm()
+                    .text_color(color(theme::WARNING))
+                    .child(REBOOT_NOTE)
+            }))
             .child(
                 div()
                     .id("leftovers")

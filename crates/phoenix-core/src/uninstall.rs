@@ -26,8 +26,8 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, Result as WindowsResult};
 
 use crate::env::{Environment, RegistryLocation};
 use crate::inventory::{
-    InstalledProgram, ProgramId, UninstallCommand, dedicated_install_folder, guid, is_registered,
-    is_shared_folder,
+    InstalledProgram, ProgramId, UninstallCommand, dedicated_install_folder, guid,
+    is_shared_folder, is_still_registered, read_program,
 };
 use crate::paths;
 
@@ -68,7 +68,8 @@ impl ProgramSnapshot {
             UninstallCommand::Executable { program, .. } => program.parent(),
             UninstallCommand::WindowsInstaller { .. }
             | UninstallCommand::Missing { .. }
-            | UninstallCommand::Ambiguous { .. } => None,
+            | UninstallCommand::Ambiguous { .. }
+            | UninstallCommand::NotAnUninstall { .. } => None,
         };
         let icon_dir = program.icon.as_ref().and_then(|icon| icon.path.parent());
         let mut related_folders: Vec<PathBuf> = Vec::new();
@@ -92,7 +93,8 @@ impl ProgramSnapshot {
             UninstallCommand::WindowsInstaller { product_code } => Some(product_code.clone()),
             UninstallCommand::Executable { .. }
             | UninstallCommand::Missing { .. }
-            | UninstallCommand::Ambiguous { .. } => guid(program.registry_key.name()),
+            | UninstallCommand::Ambiguous { .. }
+            | UninstallCommand::NotAnUninstall { .. } => guid(program.registry_key.name()),
         };
         Self {
             id: program.id.clone(),
@@ -140,19 +142,55 @@ impl FinishSignal {
     }
 }
 
+/// Whether an uninstaller's exit code asks for a restart (MSI 3010 and 1641).
+pub fn requires_reboot(exit_code: Option<u32>) -> bool {
+    exit_code.is_some_and(|code| REBOOT_CODES.contains(&code))
+}
+
 /// Runs the official uninstaller and blocks until it and every process it
 /// started have exited, or until `finish` is signalled. Never kills anything.
+///
+/// The entry is read again first: the queue confirmed `program` a while ago,
+/// and another uninstaller may have removed it or the key may hold another
+/// program now.
 pub fn uninstall(
     program: &InstalledProgram,
     env: &Environment,
     finish: &FinishSignal,
     progress: &UninstallProgress,
 ) -> UninstallOutcome {
-    if matches!(program.uninstaller, UninstallCommand::Ambiguous { .. }) {
+    if !is_still_registered(program, env) {
+        return UninstallOutcome::Removed {
+            reboot_required: false,
+        };
+    }
+    let current = read_program(&program.registry_key, env);
+    if current
+        .as_ref()
+        .is_some_and(|current| current.name.to_lowercase() != program.name.to_lowercase())
+    {
         return UninstallOutcome::Failed {
-            reason: "o comando de desinstalação é ambíguo; o desinstalador não foi executado"
+            reason: "a entrada de desinstalação mudou desde a confirmação; o desinstalador não foi executado"
                 .to_owned(),
         };
+    }
+    let program = current.as_ref().unwrap_or(program);
+    match &program.uninstaller {
+        UninstallCommand::Ambiguous { .. } => {
+            return UninstallOutcome::Failed {
+                reason: "o comando de desinstalação é ambíguo; o desinstalador não foi executado"
+                    .to_owned(),
+            };
+        }
+        UninstallCommand::NotAnUninstall { .. } => {
+            return UninstallOutcome::Failed {
+                reason: "o comando registrado instala ou repara em vez de desinstalar; ele não foi executado"
+                    .to_owned(),
+            };
+        }
+        UninstallCommand::Executable { .. }
+        | UninstallCommand::WindowsInstaller { .. }
+        | UninstallCommand::Missing { .. } => {}
     }
     let Some((executable, arguments)) = program.uninstaller.launch(env) else {
         return UninstallOutcome::UninstallerMissing;
@@ -175,9 +213,10 @@ pub fn uninstall(
             };
         }
     };
-    if !is_registered(&program.registry_key) {
-        let reboot_required = exit_code.is_some_and(|code| REBOOT_CODES.contains(&code));
-        return UninstallOutcome::Removed { reboot_required };
+    if !is_still_registered(program, env) {
+        return UninstallOutcome::Removed {
+            reboot_required: requires_reboot(exit_code),
+        };
     }
     if matches!(
         program.uninstaller,

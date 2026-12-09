@@ -180,6 +180,26 @@ fn an_unconfirmed_uninstall_waits_for_a_recheck_or_ignore() {
 }
 
 #[test]
+fn a_recheck_keeps_the_restart_the_uninstaller_asked_for() {
+    let mut flow = queue(&["A"]);
+    run_next(
+        &mut flow,
+        UninstallOutcome::NotConfirmed {
+            exit_code: Some(3010),
+        },
+    );
+
+    flow.recheck(0, false);
+
+    assert_eq!(
+        statuses(&flow)[0],
+        ItemStatus::Removed {
+            reboot_required: true
+        }
+    );
+}
+
+#[test]
 fn a_missing_uninstaller_can_be_scanned_for_leftovers_or_ignored() {
     let mut flow = queue(&["A", "B"]);
     run_next(&mut flow, UninstallOutcome::UninstallerMissing);
@@ -622,24 +642,61 @@ mod removal {
             ],
             backup_folder: None,
         };
-        let bytes = removal_totals(&cleanup).bytes;
         let mut results = [removed, ignored];
         assert_eq!(
-            removed_size_label(&results, bytes),
+            removed_size_label(&results, Some(&cleanup)),
             "Total removido (estimado): 1,3 GB"
         );
         assert_eq!(
-            removed_size_label(&results, 0),
+            removed_size_label(&results, None),
             "Total removido (estimado): 1,0 GB"
         );
         results[0].program.size = None;
         assert_eq!(
-            removed_size_label(&results, bytes),
+            removed_size_label(&results, Some(&cleanup)),
             "Total removido (parcial): 300,0 MB"
         );
         assert_eq!(
-            removed_size_label(&results, 0),
+            removed_size_label(&results, None),
             "Total removido: tamanho indisponível"
+        );
+    }
+
+    #[test]
+    fn leftovers_inside_a_measured_program_folder_are_not_counted_twice() {
+        let mb = 1024 * 1024;
+        let mut app = program("A");
+        app.install_location = Some(PathBuf::from(r"C:\Program Files\App"));
+        app.size = Some(Size {
+            bytes: 1024 * mb,
+            source: SizeSource::Computed,
+        });
+        let results = [QueueItem {
+            program: app,
+            snapshot: None,
+            status: ItemStatus::Removed {
+                reboot_required: false,
+            },
+        }];
+        let inside = Leftover {
+            size: Some(256 * mb),
+            ..leftover(r"c:\program files\app\data")
+        };
+        let outside = Leftover {
+            size: Some(512 * mb),
+            ..leftover(r"C:\ProgramData\App")
+        };
+        let cleanup = RemovalReport {
+            items: vec![
+                (inside, RemovalResult::Removed),
+                (outside, RemovalResult::Removed),
+            ],
+            backup_folder: None,
+        };
+
+        assert_eq!(
+            removed_size_label(&results, Some(&cleanup)),
+            "Total removido (estimado): 1,5 GB"
         );
     }
 

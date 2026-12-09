@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::env::{Environment, RegistryLocation};
+use crate::env::{Environment, KnownFolders, RegistryLocation};
 use crate::inventory::{InstalledProgram, protected_install_folders};
 use crate::{paths, registry, registry_cache};
 
@@ -39,9 +39,76 @@ const PROTECTED_KEYS: [&str; 3] = ["", "software", r"software\wow6432node"];
 /// First segments below a `Software` root that are never vendor keys.
 const PROTECTED_SOFTWARE_CHILDREN: [&str; 3] = ["microsoft", "classes", "policies"];
 
-pub struct Guard {
+/// Folders no program owns: drive roots, the Windows folder, known folders and
+/// their parents. Other users' profiles are laid out like this one, so their
+/// roots and the same known folders inside them count too.
+pub(crate) struct SystemFolders {
     windows: String,
-    known_folders: Vec<String>,
+    known: Vec<String>,
+    /// The folder that holds every user profile (`C:\Users`).
+    profiles: Option<String>,
+    /// This profile's known folders relative to it; `""` is the profile itself.
+    in_profile: Vec<String>,
+}
+
+impl SystemFolders {
+    pub(crate) fn new(folders: &KnownFolders) -> Self {
+        let known: Vec<String> = folders
+            .all()
+            .iter()
+            .map(|folder| paths::normalize(folder))
+            .collect();
+        let profile = paths::normalize(&folders.profile);
+        let in_profile = known
+            .iter()
+            .filter_map(|folder| {
+                let rest = folder.strip_prefix(&profile)?;
+                (rest.is_empty() || rest.starts_with('\\'))
+                    .then(|| rest.trim_start_matches('\\').to_owned())
+            })
+            .collect();
+        Self {
+            windows: paths::normalize(&folders.windows),
+            known,
+            profiles: folders.profile.parent().map(paths::normalize),
+            in_profile,
+        }
+    }
+
+    /// Why the normalized `path` belongs to the system, if it does.
+    pub(crate) fn refusal(&self, path: &str) -> Option<Refusal> {
+        if paths::is_drive_root(path) {
+            return Some(Refusal::DriveRoot);
+        }
+        if paths::is_within(path, &self.windows) {
+            return Some(Refusal::SystemFolder);
+        }
+        if self.known.iter().any(|known| known == path) {
+            return Some(Refusal::KnownFolder);
+        }
+        if self.known.iter().any(|known| paths::is_within(known, path)) {
+            return Some(Refusal::ContainsKnownFolder);
+        }
+        // Inside any profile: `user\relative`.
+        let relative = self
+            .profiles
+            .as_deref()
+            .and_then(|profiles| path.strip_prefix(profiles))
+            .and_then(|rest| rest.strip_prefix('\\'))
+            .filter(|inside| !inside.is_empty())
+            .map(|inside| inside.split_once('\\').map_or("", |(_, relative)| relative))?;
+        if self.in_profile.iter().any(|known| known == relative) {
+            return Some(Refusal::KnownFolder);
+        }
+        self.in_profile
+            .iter()
+            .any(|known| paths::is_within(known, relative))
+            .then_some(Refusal::ContainsKnownFolder)
+    }
+}
+
+pub struct Guard {
+    system: SystemFolders,
     other_programs: Vec<String>,
     /// Uninstall entries and display names of the programs that stay installed.
     installed_entries: Vec<(RegistryLocation, String)>,
@@ -54,13 +121,7 @@ impl Guard {
     /// (and the folders those point to) and their uninstall entries are protected.
     pub fn new(env: &Environment, installed: &[InstalledProgram]) -> Self {
         Self {
-            windows: paths::normalize(&env.folders.windows),
-            known_folders: env
-                .folders
-                .all()
-                .iter()
-                .map(|folder| paths::normalize(folder))
-                .collect(),
+            system: SystemFolders::new(&env.folders),
             other_programs: installed
                 .iter()
                 .flat_map(|program| protected_install_folders(program, env))
@@ -86,21 +147,8 @@ impl Guard {
     }
 
     fn check_normalized(&self, path: &str) -> Result<(), Refusal> {
-        if paths::is_drive_root(path) {
-            return Err(Refusal::DriveRoot);
-        }
-        if paths::is_within(path, &self.windows) {
-            return Err(Refusal::SystemFolder);
-        }
-        if self.known_folders.iter().any(|known| known == path) {
-            return Err(Refusal::KnownFolder);
-        }
-        if self
-            .known_folders
-            .iter()
-            .any(|known| paths::is_within(known, path))
-        {
-            return Err(Refusal::ContainsKnownFolder);
+        if let Some(refusal) = self.system.refusal(path) {
+            return Err(refusal);
         }
         if self
             .other_programs

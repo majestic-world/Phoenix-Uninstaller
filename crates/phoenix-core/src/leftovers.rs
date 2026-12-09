@@ -127,7 +127,8 @@ pub fn scan_leftovers(
         .into_iter()
         .filter(|p| p.id != snapshot.id)
         .collect();
-    let scan = Scan::new(snapshot, &others, env);
+    let guard = Guard::new(env, &others);
+    let scan = Scan::new(snapshot, &others, &guard, env);
     let mut found = Vec::new();
     entering(ScanPhase::Folders);
     scan.install_folders(&mut found);
@@ -138,7 +139,6 @@ pub fn scan_leftovers(
     entering(ScanPhase::Shortcuts);
     scan.shortcuts(&mut found);
     entering(ScanPhase::Review);
-    let guard = Guard::new(env, &others);
     found.retain(|leftover| match &leftover.location {
         Location::Path(path) => guard.check_path(path).is_ok(),
         Location::Registry(key) => guard.check_key(key).is_ok(),
@@ -165,18 +165,33 @@ pub fn scan_leftovers(
             });
         }
     }
+    sort_for_review(&mut found);
+    found
+}
+
+/// The leftovers of several scans as one review: an item another program's
+/// scan already covers (inside one of its folders or keys) is dropped, so a
+/// folder selected for removal never takes along a separate item left unchecked.
+pub fn combine_scans(scans: impl IntoIterator<Item = Vec<Leftover>>) -> Vec<Leftover> {
+    let mut combined = outermost(scans.into_iter().flatten().collect());
+    sort_for_review(&mut combined);
+    combined
+}
+
+fn sort_for_review(found: &mut [Leftover]) {
     found.sort_by(|a, b| {
         (a.kind, Reverse(a.confidence))
             .cmp(&(b.kind, Reverse(b.confidence)))
             .then_with(|| location_text(&a.location).cmp(&location_text(&b.location)))
     });
-    found
 }
 
 struct Scan<'a> {
     snapshot: &'a ProgramSnapshot,
     names: ProductNames,
     env: &'a Environment,
+    /// Protects the other programs; shortcuts into their folders are theirs.
+    guard: &'a Guard,
     /// Normalized display names of the other installed programs.
     other_names: Vec<String>,
     install: Option<String>,
@@ -191,6 +206,7 @@ impl<'a> Scan<'a> {
     fn new(
         snapshot: &'a ProgramSnapshot,
         others: &[InstalledProgram],
+        guard: &'a Guard,
         env: &'a Environment,
     ) -> Self {
         let names = ProductNames::new(&snapshot.name, snapshot.publisher.as_deref());
@@ -207,6 +223,7 @@ impl<'a> Scan<'a> {
             snapshot,
             names,
             env,
+            guard,
             other_names,
             install,
             owned_related,
@@ -480,7 +497,11 @@ impl<'a> Scan<'a> {
                 continue;
             };
             let normalized = paths::normalize(&target);
-            let offered = if self
+            let offered = if self.guard.check_path(&target).is_err() {
+                // The target belongs to a program that stays installed (it may
+                // live inside this program's folder) or to Windows.
+                None
+            } else if self
                 .program_folders
                 .iter()
                 .any(|folder| paths::is_within(&normalized, folder))

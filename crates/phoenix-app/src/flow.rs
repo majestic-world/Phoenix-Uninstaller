@@ -2,6 +2,7 @@
 //! Programs → confirmation → queue → (leftovers) → Programs.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use crate::format::{format_size, plural};
 
@@ -9,7 +10,7 @@ use phoenix_core::guard::Refusal;
 use phoenix_core::inventory::InstalledProgram;
 use phoenix_core::leftovers::{Confidence, Leftover, LeftoverKind, Location, Reason};
 use phoenix_core::removal::{RemovalReport, RemovalResult};
-use phoenix_core::uninstall::{ProgramSnapshot, UninstallOutcome};
+use phoenix_core::uninstall::{ProgramSnapshot, UninstallOutcome, requires_reboot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemStatus {
@@ -316,14 +317,15 @@ impl Flow {
         };
     }
 
-    /// "Verificar novamente" on an unconfirmed item.
+    /// "Verificar novamente" on an unconfirmed item. A restart the uninstaller
+    /// asked for still applies once the registry confirms the removal.
     pub fn recheck(&mut self, index: usize, still_registered: bool) {
         if let Some(item) = self.item_mut(index)
-            && matches!(item.status, ItemStatus::NotConfirmed { .. })
+            && let ItemStatus::NotConfirmed { exit_code } = item.status
             && !still_registered
         {
             item.status = ItemStatus::Removed {
-                reboot_required: false,
+                reboot_required: requires_reboot(exit_code),
             };
         }
     }
@@ -485,16 +487,45 @@ pub fn uninstalled_count(results: &[QueueItem]) -> usize {
         .count()
 }
 
-/// Display estimate from the inventory before uninstall and the successful cleanup results.
-pub fn removed_size_label(results: &[QueueItem], leftover_bytes: u64) -> String {
-    let mut total = leftover_bytes;
+/// Shown on every screen that ends a queue in which an uninstaller asked for a restart.
+pub const REBOOT_NOTE: &str = "Reinicie o computador para concluir a desinstalação.";
+
+/// Whether an uninstaller of the queue asked for a restart.
+pub fn reboot_required(results: &[QueueItem]) -> bool {
+    results.iter().any(|item| {
+        matches!(
+            item.status,
+            ItemStatus::Removed {
+                reboot_required: true
+            }
+        )
+    })
+}
+
+/// Display estimate: the size of each removed program before its uninstall,
+/// plus what the cleanup removed outside those programs' folders. Leftovers
+/// inside a program's folder are already part of its size.
+pub fn removed_size_label(results: &[QueueItem], removal: Option<&RemovalReport>) -> String {
+    let mut total: u64 = 0;
     let mut partial = false;
+    let mut counted_folders: Vec<&Path> = Vec::new();
     for item in results {
         if matches!(item.status, ItemStatus::Removed { .. }) {
             match item.program.size {
-                Some(size) => total = total.saturating_add(size.bytes),
+                Some(size) => {
+                    total = total.saturating_add(size.bytes);
+                    counted_folders.extend(item.program.install_location.as_deref());
+                }
                 None => partial = true,
             }
+        }
+    }
+    for (leftover, result) in removal.iter().flat_map(|removal| &removal.items) {
+        if let Location::Path(path) = &leftover.location
+            && was_removed(result)
+            && !counted_folders.iter().any(|folder| is_inside(path, folder))
+        {
+            total = total.saturating_add(leftover.size.unwrap_or(0));
         }
     }
     match (partial, total) {
@@ -502,6 +533,17 @@ pub fn removed_size_label(results: &[QueueItem], leftover_bytes: u64) -> String 
         (true, _) => format!("Total removido (parcial): {}", format_size(total)),
         (false, _) => format!("Total removido (estimado): {}", format_size(total)),
     }
+}
+
+/// Whether `path` is `folder` or lies below it, ignoring case.
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    let path = path.to_string_lossy().to_lowercase();
+    let folder = folder.to_string_lossy().to_lowercase();
+    let folder = folder.trim_end_matches('\\');
+    path == folder
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// The question of the uninstall confirmation.
@@ -555,15 +597,7 @@ pub struct RemovalTotals {
 pub fn removal_totals(report: &RemovalReport) -> RemovalTotals {
     let mut totals = RemovalTotals::default();
     for (item, result) in &report.items {
-        let removed = match result {
-            RemovalResult::Removed
-            | RemovalResult::DeletedPermanently
-            | RemovalResult::Unlinked => true,
-            RemovalResult::AlreadyGone | RemovalResult::Refused(_) | RemovalResult::Failed(_) => {
-                false
-            }
-        };
-        if !removed {
+        if !was_removed(result) {
             continue;
         }
         match item.location {
@@ -575,6 +609,15 @@ pub fn removal_totals(report: &RemovalReport) -> RemovalTotals {
         }
     }
     totals
+}
+
+fn was_removed(result: &RemovalResult) -> bool {
+    match result {
+        RemovalResult::Removed | RemovalResult::DeletedPermanently | RemovalResult::Unlinked => {
+            true
+        }
+        RemovalResult::AlreadyGone | RemovalResult::Refused(_) | RemovalResult::Failed(_) => false,
+    }
 }
 
 pub fn kind_label(kind: LeftoverKind) -> &'static str {

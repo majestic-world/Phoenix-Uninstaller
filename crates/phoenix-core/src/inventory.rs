@@ -15,6 +15,7 @@ pub use crate::icon::{IconImage, load_icon};
 
 use crate::date::Date;
 use crate::env::{Environment, Hive, RegistryLocation, RegistryView};
+use crate::guard::SystemFolders;
 use crate::icon::msi_product_icon;
 use crate::{paths, registry};
 
@@ -86,10 +87,15 @@ pub enum UninstallCommand {
     Ambiguous {
         command_line: String,
     },
+    /// An `msiexec` command line that would install, repair or configure the
+    /// product instead of removing it; it is never run.
+    NotAnUninstall {
+        command_line: String,
+    },
 }
 
 impl UninstallCommand {
-    /// Program and arguments to launch, or `None` when the uninstaller is missing or ambiguous.
+    /// Program and arguments to launch, or `None` when the uninstaller must not run.
     pub fn launch(&self, env: &Environment) -> Option<(PathBuf, String)> {
         match self {
             Self::Executable { program, arguments } => Some((program.clone(), arguments.clone())),
@@ -97,7 +103,7 @@ impl UninstallCommand {
                 env.folders.system_dir().join("msiexec.exe"),
                 format!("/X{product_code}"),
             )),
-            Self::Missing { .. } | Self::Ambiguous { .. } => None,
+            Self::Missing { .. } | Self::Ambiguous { .. } | Self::NotAnUninstall { .. } => None,
         }
     }
 }
@@ -173,17 +179,12 @@ pub(crate) fn dedicated_install_folder<'a>(
     (real_folder && !is_shared_folder(location, env)).then_some(location)
 }
 
-/// A drive root, a known folder or a parent of one: never one program's own
-/// folder (seen in broken entries whose `InstallLocation` is `C:\Program Files`).
+/// A system folder (see `SystemFolders`): never one program's own folder
+/// (seen in broken entries whose `InstallLocation` is `C:\Program Files`).
 pub(crate) fn is_shared_folder(path: &Path, env: &Environment) -> bool {
-    let normalized = paths::normalize(path);
-    paths::is_drive_root(&normalized)
-        || paths::is_within(&normalized, &paths::normalize(&env.folders.windows))
-        || env
-            .folders
-            .all()
-            .iter()
-            .any(|folder| paths::is_within(&paths::normalize(folder), &normalized))
+    SystemFolders::new(&env.folders)
+        .refusal(&paths::normalize(path))
+        .is_some()
 }
 
 /// Normalized folders the guard protects for an installed program: its install
@@ -219,13 +220,33 @@ pub(crate) fn is_orphan(program: &InstalledProgram) -> bool {
             // SAFETY: the product code outlives the call.
             unsafe { MsiQueryProductStateW(&code) == INSTALLSTATE_UNKNOWN }
         }
-        UninstallCommand::Executable { .. } | UninstallCommand::Ambiguous { .. } => false,
+        UninstallCommand::Executable { .. }
+        | UninstallCommand::Ambiguous { .. }
+        | UninstallCommand::NotAnUninstall { .. } => false,
     }
 }
 
-/// Whether an uninstall entry still exists.
-pub fn is_registered(location: &RegistryLocation) -> bool {
-    registry::exists(location)
+/// Whether the program is still registered: its own entry, or an entry with
+/// the same key name and display name in another root, which the list merges
+/// into the same row.
+pub fn is_still_registered(program: &InstalledProgram, env: &Environment) -> bool {
+    registry::exists(&program.registry_key)
+        || env.uninstall_roots.iter().any(|root| {
+            let location = root.child(program.registry_key.name());
+            location != program.registry_key
+                && registry::open(&location)
+                    .and_then(|key| registry::string(&key, "DisplayName"))
+                    .is_some_and(|name| name.to_lowercase() == program.name.to_lowercase())
+        })
+}
+
+/// The entry at `location` as it reads now, without its icon.
+pub(crate) fn read_program(
+    location: &RegistryLocation,
+    env: &Environment,
+) -> Option<InstalledProgram> {
+    let key = registry::open(location)?;
+    Some(read_registration(&key, location.clone(), env))
 }
 
 fn read_entry(
@@ -247,7 +268,9 @@ fn read_entry(
                 index: 0,
             }),
             UninstallCommand::WindowsInstaller { product_code } => msi_product_icon(product_code),
-            UninstallCommand::Missing { .. } | UninstallCommand::Ambiguous { .. } => None,
+            UninstallCommand::Missing { .. }
+            | UninstallCommand::Ambiguous { .. }
+            | UninstallCommand::NotAnUninstall { .. } => None,
         });
     Some(program)
 }
@@ -317,9 +340,18 @@ fn resolve_command(
         // entry's command line points to a wrapper.
         return UninstallCommand::WindowsInstaller { product_code };
     }
-    let expanded = paths::expand_env(command_line.trim());
-    if let Some(product_code) = msiexec_product_code(&expanded) {
-        return UninstallCommand::WindowsInstaller { product_code };
+    // Tabs never appear in file names; they separate words like spaces.
+    let expanded = paths::expand_env(command_line.trim()).replace('\t', " ");
+    match msiexec_action(&expanded) {
+        Some(Msiexec::Product(product_code)) => {
+            return UninstallCommand::WindowsInstaller { product_code };
+        }
+        Some(Msiexec::Other) => {
+            return UninstallCommand::NotAnUninstall {
+                command_line: command_line.to_owned(),
+            };
+        }
+        Some(Msiexec::Package) | None => {}
     }
     match split_program(&expanded, env) {
         Split::Program(program, arguments) if program.is_file() => {
@@ -342,20 +374,73 @@ fn is_switch(token: &str) -> bool {
     token.starts_with('/')
 }
 
-/// The product code of an `msiexec /I{…}` or `/X{…}` command line.
-fn msiexec_product_code(command_line: &str) -> Option<String> {
+/// What an `msiexec` command line does, read from its action option.
+enum Msiexec {
+    /// `/X` or `/I` with a product code: runs as `msiexec /X{code}`.
+    Product(String),
+    /// `/X` with a package file: an uninstall, run as written.
+    Package,
+    /// Install, repair, patch, or no action recognized: never run.
+    Other,
+}
+
+/// The action of an `msiexec` command line; `None` for any other program.
+fn msiexec_action(command_line: &str) -> Option<Msiexec> {
     let (program, arguments) = match command_line.strip_prefix('"') {
         Some(rest) => rest.split_once('"')?,
-        None => command_line.split_once(' ')?,
+        None => command_line.split_once(' ').unwrap_or((command_line, "")),
     };
     let name = Path::new(program.trim()).file_name()?.to_str()?;
-    let is_msiexec =
-        name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec");
-    if is_msiexec {
-        find_guid(arguments)
-    } else {
-        None
+    if !(name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec")) {
+        return None;
     }
+    let mut words = arguments.split_whitespace();
+    while let Some(word) = words.next() {
+        let Some(option) = word.strip_prefix(['/', '-']) else {
+            continue;
+        };
+        // An action takes its operand attached (`/X{code}`) or as the next word.
+        let action = [
+            ("uninstall", true),
+            ("package", false),
+            ("x", true),
+            ("i", false),
+        ]
+        .into_iter()
+        .find_map(|(name, removes)| {
+            let rest = option
+                .get(..name.len())
+                .filter(|head| head.eq_ignore_ascii_case(name))
+                .map(|_| &option[name.len()..])?;
+            (rest.is_empty() || rest.starts_with('{')).then_some((removes, rest))
+        });
+        let Some((removes, attached)) = action else {
+            if is_other_msiexec_action(option) {
+                return Some(Msiexec::Other);
+            }
+            continue;
+        };
+        let operand = if attached.is_empty() {
+            words.next().unwrap_or_default()
+        } else {
+            attached
+        };
+        return Some(match guid(operand.trim_matches('"')) {
+            Some(product_code) => Msiexec::Product(product_code),
+            None if removes => Msiexec::Package,
+            None => Msiexec::Other,
+        });
+    }
+    Some(Msiexec::Other)
+}
+
+/// Repair (`/f` and its flags), administrative install, advertise, patch and update.
+fn is_other_msiexec_action(option: &str) -> bool {
+    let option = option.to_ascii_lowercase();
+    ["a", "jm", "ju", "p", "update"].contains(&option.as_str())
+        || option
+            .strip_prefix('f')
+            .is_some_and(|flags| flags.chars().all(|flag| "pocemsuvda".contains(flag)))
 }
 
 enum Split {
@@ -437,10 +522,6 @@ fn resolve_bare(program: &str, env: &Environment) -> PathBuf {
     }
     let windows = env.folders.windows.join(&file);
     if windows.is_file() { windows } else { system }
-}
-
-fn find_guid(text: &str) -> Option<String> {
-    guid(text.get(text.find('{')?..)?.get(..38)?)
 }
 
 /// `text` as an uppercase product code when it is a braced GUID.
